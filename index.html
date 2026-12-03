@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Gatorrent — Torrent, YouTube &amp; SoundCloud downloader with a creature economy</title>
+<meta name="description" content="Gatorrent is a torrent client with YouTube and SoundCloud downloads, an integrated video player, and a creature economy: DINO is the coin, CROC is the token, GAT is governance.">
+<!-- Google AdSense (pub-ID-only wiring). Publisher: pub-5584590642779290. Anchor ads are enabled in the AdSense dashboard (Ads > Auto ads > Anchor ads > Bottom). No ad renders until the site is live and AdSense approves it, and there are no slot IDs yet — only Gary creating ad units in AdSense can supply them. -->
+<script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-5584590642779290" crossorigin="anonymous"></script>
+<style>
+  :root{
+    --bg:#17171c;
+    --bg2:#1f1f26;
+    --card:#26262f;
+    --card2:#2d2d38;
+    --line:#3a3a46;
+    --text:#e8e8ee;
+    --muted:#a9a9b8;
+    --purple:#8b5cf6;
+    --purple2:#a78bfa;
+    --purple-deep:#7c3aed;
+    --purple-soft:#c4b5fd;
+    --green:#4ade80;
+    --amber:#fbbf24;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{
+    background:var(--bg);
+    color:var(--text);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+    line-height:1.6;
+    /* Space for the footer anchor adbar so the sticky ad never covers the footer. */
+    padding-bottom:90px;
+  }
+  a{color:var(--purple2);text-decoration:none}
+  a:hover{text-decoration:underline}
+  .wrap{max-width:960px;margin:0 auto;padding:0 20px}
+  header{
+    background:linear-gradient(135deg,#1f1f26 0%,#2a2138 55%,#3b2a63 100%);
+    border-bottom:1px solid var(--line);
+    padding:64px 0 56px;
+    text-align:center;
+  }
+  header img.logo{
+    width:120px;height:120px;object-fit:contain;
+    filter:drop-shadow(0 8px 24px rgba(139,92,246,.45));
+    margin-bottom:18px;
+  }
+  h1{font-size:44px;line-height:1.1;letter-spacing:-.5px}
+  h1 .g{color:var(--purple2)}
+  .tagline{color:var(--muted);font-size:19px;margin-top:12px;max-width:640px;margin-left:auto;margin-right:auto}
+  .tagline b{color:var(--purple-soft);font-weight:600}
+  .cta-row{margin-top:28px;display:flex;gap:12px;justify-content:center;flex-wrap:wrap}
+  .btn{
+    display:inline-block;padding:13px 26px;border-radius:10px;font-weight:700;font-size:16px;
+    border:1px solid transparent;cursor:pointer;
+  }
+  .btn:hover{text-decoration:none}
+  .btn-primary{background:var(--purple-deep);color:#fff;box-shadow:0 6px 24px rgba(124,58,237,.45)}
+  .btn-primary:hover{background:#8b5cf6}
+  .btn-ghost{background:transparent;color:var(--purple-soft);border-color:var(--purple)}
+  .btn-ghost:hover{background:rgba(139,92,246,.12)}
+  .pill-row{margin-top:22px;display:flex;gap:8px;justify-content:center;flex-wrap:wrap}
+  .pill{
+    font-size:13px;color:var(--muted);border:1px solid var(--line);border-radius:999px;
+    padding:5px 12px;background:rgba(255,255,255,.03);
+  }
+  .pill b{color:var(--purple-soft);font-weight:600}
+  section{padding:52px 0}
+  section h2{font-size:28px;letter-spacing:-.3px;margin-bottom:6px}
+  section h2 .g{color:var(--purple2)}
+  .sub{color:var(--muted);margin-bottom:24px;max-width:720px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px}
+  .card{
+    background:var(--card);border:1px solid var(--line);border-radius:14px;padding:22px;
+  }
+  .card h3{font-size:18px;margin-bottom:8px}
+  .card h3 .ic{color:var(--purple2)}
+  .card p{color:var(--muted);font-size:15px}
+  .card p b{color:var(--text);font-weight:600}
+  .coins{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:16px}
+  .coin{
+    background:linear-gradient(160deg,var(--card) 0%,#2e2444 100%);
+    border:1px solid var(--purple);border-radius:14px;padding:24px;
+  }
+  .coin .sym{
+    display:inline-block;font-size:13px;font-weight:800;letter-spacing:1px;
+    color:#fff;background:var(--purple-deep);border-radius:999px;padding:4px 12px;margin-bottom:10px;
+  }
+  .coin h3{font-size:22px;margin-bottom:4px}
+  .coin .role{color:var(--purple-soft);font-weight:600;font-size:14px;margin-bottom:10px}
+  .coin p{color:var(--muted);font-size:15px}
+  .status{border:1px solid var(--line);border-radius:14px;overflow:hidden}
+  .status-row{
+    display:flex;gap:14px;align-items:flex-start;padding:16px 20px;
+    border-bottom:1px solid var(--line);background:var(--bg2);
+  }
+  .status-row:last-child{border-bottom:none}
+  .dot{flex:0 0 auto;width:12px;height:12px;border-radius:50%;margin-top:6px}
+  .dot.ok{background:var(--green);box-shadow:0 0 10px rgba(74,222,128,.7)}
+  .dot.soon{background:var(--amber);box-shadow:0 0 10px rgba(251,191,36,.7)}
+  .dot.build{background:var(--purple2);box-shadow:0 0 10px rgba(167,139,250,.7)}
+  .status-row b{display:block;font-size:16px}
+  .status-row span{color:var(--muted);font-size:15px}
+  .steps{counter-reset:step;display:grid;gap:12px}
+  .step{
+    display:flex;gap:16px;background:var(--card);border:1px solid var(--line);
+    border-radius:12px;padding:18px 20px;align-items:flex-start;
+  }
+  .step .n{
+    flex:0 0 auto;width:34px;height:34px;border-radius:50%;background:var(--purple-deep);
+    color:#fff;font-weight:800;display:flex;align-items:center;justify-content:center;
+  }
+  .step b{display:block;font-size:16px;margin-bottom:2px}
+  .step span{color:var(--muted);font-size:15px}
+  .step code{
+    background:#17171c;border:1px solid var(--line);border-radius:6px;
+    padding:2px 7px;font-size:13px;color:var(--purple-soft);
+  }
+  footer{
+    border-top:1px solid var(--line);padding:32px 0 44px;text-align:center;color:var(--muted);font-size:14px;
+  }
+  /* Footer anchor adbar — sticky bottom bar for the AdSense anchor ad. Transparent and collapsed when empty; AdSense fills it when an ad serves. */
+  .anchor-adbar{
+    position:fixed;left:0;right:0;bottom:0;z-index:1000;
+    display:flex;justify-content:center;align-items:center;
+    min-height:0;background:transparent;
+  }
+  footer .links{margin-bottom:10px}
+  footer .links a{margin:0 10px}
+  @media (max-width:600px){
+    h1{font-size:34px}
+    header{padding:48px 0 40px}
+    section{padding:38px 0}
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="wrap">
+    <img class="logo" src="https://raw.githubusercontent.com/GareBear99/gatorrent/main/Art/GaTorrent.png" alt="Gatorrent logo">
+    <h1>Gator<span class="g">rent</span></h1>
+    <p class="tagline">A torrent client with <b>YouTube</b> and <b>SoundCloud</b> downloads, an integrated video player, and a creature economy. <b>DINO</b> is the coin, <b>CROC</b> is the token, <b>GAT</b> is governance.</p>
+    <div class="cta-row">
+      <a class="btn btn-primary" href="https://github.com/GareBear99/gatorrent">Get it on GitHub</a>
+      <a class="btn btn-ghost" href="https://github.com/GareBear99/gatorrent#readme">Read the README</a>
+    </div>
+    <div class="pill-row">
+      <span class="pill"><b>Torrents</b> &middot; magnet + .torrent</span>
+      <span class="pill"><b>YouTube</b> &middot; singles + playlists</span>
+      <span class="pill"><b>SoundCloud</b> &middot; tracks + sets</span>
+      <span class="pill"><b>macOS + Linux</b> &middot; Windows untested</span>
+    </div>
+  </div>
+</header>
+
+<section>
+  <div class="wrap">
+    <h2>What it <span class="g">does</span></h2>
+    <p class="sub">One app for getting media and watching it. No ads, no paywall on the client itself.</p>
+    <div class="grid">
+      <div class="card">
+        <h3><span class="ic">&#11015;</span> Torrents, for real</h3>
+        <p><b>Magnet links and .torrent files</b>, with seeding. A full Ubuntu ISO downloaded end-to-end on a Mac, 24% to 100%, then seeding. Real peers, real bytes.</p>
+      </div>
+      <div class="card">
+        <h3><span class="ic">&#9654;</span> YouTube singles &amp; playlists</h3>
+        <p><b>Single videos and whole playlists</b>, downloaded in order, tracked in a manifest text file you can refer back to. A one-track playlist no longer aborts the whole download.</p>
+      </div>
+      <div class="card">
+        <h3><span class="ic">&#9835;</span> SoundCloud tracks &amp; sets</h3>
+        <p><b>Single tracks and /sets/ playlists</b>. Sets used to fail end-to-end; they are fixed and download as a playlist.</p>
+      </div>
+      <div class="card">
+        <h3><span class="ic">&#127916;</span> Built-in video player</h3>
+        <p><b>VLC-based player inside the app</b>, plus an integrated browser. Play what you downloaded without leaving Gatorrent.</p>
+      </div>
+      <div class="card">
+        <h3><span class="ic">&#128293;</span> Speed you can trust</h3>
+        <p><b>One honest speed measurement.</b> The speed readout used to be corrupted by mixed units and a shared timer; it now runs through a triple buffer and a single-producer queue, so the number on screen is the real number.</p>
+      </div>
+      <div class="card">
+        <h3><span class="ic">&#129416;</span> It stays up</h3>
+        <p><b>The loader lock-up is fixed.</b> The app used to freeze after about a week of seeding a pile of movies. Seeding updates are throttled, the log rotates, and a health line reports the real state.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section style="background:var(--bg2);border-top:1px solid var(--line);border-bottom:1px solid var(--line)">
+  <div class="wrap">
+    <h2>The <span class="g">economy</span></h2>
+    <p class="sub">Bandwidth earns creatures. The creatures are the currency. This is the model, stated plainly &mdash; the on-chain part is being built now and is not live yet.</p>
+    <div class="coins">
+      <div class="coin">
+        <span class="sym">DINO</span>
+        <h3>Dino</h3>
+        <div class="role">The coin</div>
+        <p>Earned by seeding and uploading. DINO is the main one &mdash; treated as the coin. Token-first on Base; DINO gets its own chain and becomes a real coin later, if it takes off.</p>
+      </div>
+      <div class="coin">
+        <span class="sym">CROC</span>
+        <h3>Croc</h3>
+        <div class="role">The token</div>
+        <p>Earned by downloading. CROC is the token. Dinos and crocs are fungible &mdash; coin and token &mdash; not NFTs. They have no art, just emojis.</p>
+      </div>
+      <div class="coin">
+        <span class="sym">GAT</span>
+        <h3>Gat</h3>
+        <div class="role">Governance</div>
+        <p>GAT is the governance token. It is spent, not just held: crack eggs for speed, hatch and evolve, pay minting fees. Staking locks tokens; it does not remove supply, so it is not a sink.</p>
+      </div>
+    </div>
+    <p class="sub" style="margin-top:20px;margin-bottom:0">The loop, as designed: bandwidth &rarr; siphon &rarr; egg &rarr; hatch &rarr; croc or dino &rarr; redeem, stake, or crack for speed. The pool is peer-to-peer &mdash; there is no central server. Each person&rsquo;s connection is enough to run the egging network, and participants verify each other from the pool, so the numbers are real, not self-reported. Even one user detected is a server pool to use from.</p>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <h2>Honest <span class="g">status</span></h2>
+    <p class="sub">What is proven, what is being built, and what is not claimed. No fantasy numbers, no fake features.</p>
+    <div class="status">
+      <div class="status-row">
+        <span class="dot ok"></span>
+        <div><b>Torrent downloads &mdash; proven live</b><span>Ubuntu ISO, 5.82&nbsp;GB, completed 24% &rarr; 100% and seeding on a Mac, with real peers.</span></div>
+      </div>
+      <div class="status-row">
+        <span class="dot ok"></span>
+        <div><b>Speed, siphon &amp; loader fixes &mdash; tested</b><span>Triple-buffer + SPSC speed ring (20/20 tests), SoundCloud sets (27/27), loader lock-up fix (20/20 + 10/10 smoke). Log refresh 188&times; faster at a million lines.</span></div>
+      </div>
+      <div class="status-row">
+        <span class="dot build"></span>
+        <div><b>Media downloads &mdash; real features, live proof in progress</b><span>YouTube single + playlist and SoundCloud single + sets are real code paths. End-to-end proof on the new build (including a 478-track playlist) is running now.</span></div>
+      </div>
+      <div class="status-row">
+        <span class="dot soon"></span>
+        <div><b>Crypto &mdash; deploying on Base by Dec 10, 2026</b><span>DINO, CROC and GAT go out as our own tokens on Base (under $1 to deploy). Not live yet &mdash; the economy in the app today is local. DINO gets its own chain later, if it takes off.</span></div>
+      </div>
+      <div class="status-row">
+        <span class="dot soon"></span>
+        <div><b>Spotify &mdash; coming via spotdl</b><span>Spotify downloads will use spotdl (a YouTube audio match to Spotify metadata &mdash; not Spotify&rsquo;s own audio, and never lossless). Not implemented yet. Today: YouTube + SoundCloud + torrents.</span></div>
+      </div>
+      <div class="status-row">
+        <span class="dot soon"></span>
+        <div><b>Windows &mdash; untested</b><span>macOS and Linux are the tested platforms. Windows is not claimed to work until it is actually tested there.</span></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section style="background:var(--bg2);border-top:1px solid var(--line);border-bottom:1px solid var(--line)">
+  <div class="wrap">
+    <h2>Run <span class="g">it</span></h2>
+    <p class="sub">macOS and Linux. You need Python, VLC, and yt-dlp on your PATH for media downloads.</p>
+    <div class="steps">
+      <div class="step"><span class="n">1</span><div><b>Clone it</b><span><code>git clone https://github.com/GareBear99/gatorrent.git</code></span></div></div>
+      <div class="step"><span class="n">2</span><div><b>Install the requirements</b><span><code>python3 -m venv venv &amp;&amp; source venv/bin/activate &amp;&amp; pip install -r requirements.txt</code> &mdash; plus VLC and yt-dlp.</span></div></div>
+      <div class="step"><span class="n">3</span><div><b>Launch it</b><span><code>./run.sh</code> &mdash; that is the one supported launch path.</span></div></div>
+    </div>
+    <p class="sub" style="margin-top:18px;margin-bottom:0">Full instructions, troubleshooting, and what each system does are in the <a href="https://github.com/GareBear99/gatorrent#readme">README</a>.</p>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <div class="links">
+      <a href="https://github.com/GareBear99/gatorrent">GitHub repo</a>
+      <a href="https://garebearproductionz.itch.io/">itch.io &mdash; GareBearProductionz</a>
+      <a href="https://github.com/GareBear99/gatorrent/issues">Issues</a>
+    </div>
+    <div>Gatorrent &mdash; by GareBearProductionz / TizWildin Entertainment. Torrent, YouTube &amp; SoundCloud downloads with a creature economy. DINO is the coin, CROC is the token, GAT is governance.</div>
+  </div>
+</footer>
+
+<!-- Footer anchor adbar (AdSense). Prep only: the AdSense script above is wired pub-ID-only (pub-5584590642779290). To show the anchor ad, enable Anchor ads (Bottom) in AdSense > Ads > Auto ads. No ad renders until the site is live and AdSense approves it. For a manual anchor unit instead, create a display ad unit in AdSense, then put this inside the div below (replacing YOUR_SLOT_ID): <ins class="adsbygoogle" style="display:block" data-ad-client="ca-pub-5584590642779290" data-ad-slot="YOUR_SLOT_ID" data-ad-format="anchor"></ins> and add (adsbygoogle = window.adsbygoogle || []).push({}); -->
+<div class="anchor-adbar" id="footer-anchor-adbar"></div>
+
+</body>
+</html>

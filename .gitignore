@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Local runtime data — never commit these (keys, wallets, balances, test data)
+*.json
+*.db
+*.sqlite3
+*.log
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# macOS / Windows
+.DS_Store
+Thumbs.db
+
+# Local state
+torrent_states/
+downloads/
+media_list.txt
