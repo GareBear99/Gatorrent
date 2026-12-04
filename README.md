@@ -216,6 +216,4 @@ opening a public issue.
 
 ## License
 
-Provided as-is for personal use. No open-source license has been applied to
-this repository yet — if you want to reuse the code, please ask first via an
-issue.
+This project is licensed under the GNU General Public License v3.0 - see the [LICENSE](LICENSE) file for details.
