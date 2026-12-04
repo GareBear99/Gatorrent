@@ -1,91 +1,150 @@
+> 🐊 Part of the [TizWildin Entertainment Hub](https://garebear99.github.io/TizWildinEntertainmentHUB/) — creator tools, plugins, and release surfaces by GareBearProductionz.
+>
+> 🌐 **[Landing page](https://garebear99.github.io/Gatorrent/)** · 🎧 [SoundCloud](https://soundcloud.com/tizwildin) · ▶️ [YouTube](https://www.youtube.com/@gfgfvmhj)
+
+<div align="center">
+
 # Gatorrent
 
-![Gatorrent front image](Art/GaTorrent.png)
+### Torrent, YouTube & SoundCloud downloads in one app — with a creature economy
 
-A torrent client with YouTube and SoundCloud downloads, an integrated video player, and a creature economy. **DINO is the coin, CROC is the token, GAT is governance.**
+<img src="Art/GaTorrent.png" alt="Gatorrent" width="720">
 
-Landing page: https://garebear99.github.io/Gatorrent
+<br>
+
+<img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Linux-94a3b8?style=flat" alt="Platform: macOS and Linux" />
+<img src="https://img.shields.io/badge/Python-3.11%2B-3776ab?style=flat&logo=python&logoColor=white" alt="Python 3.11+" />
+<img src="https://img.shields.io/badge/Version-1.0.0%20Alpha-f59e0b?style=flat" alt="Version 1.0.0 Alpha" />
+<img src="https://img.shields.io/badge/Status-Active%20development-22c55e?style=flat" alt="Status: active development" />
+<a href="https://github.com/GareBear99/gatorrent"><img src="https://img.shields.io/github/stars/GareBear99/gatorrent?style=flat&label=Stars&color=eab308" alt="GitHub stars" /></a>
+
+</div>
+
+Gatorrent is a desktop download client. Give it a torrent, a YouTube video, or a
+SoundCloud track and it downloads it — with a built-in browser to find things
+and a built-in player to play them, so you never have to leave the app.
+
+Wrapped around the downloader is a creature economy: bandwidth you contribute
+earns eggs, eggs hatch into crocs and dinos, and the creatures are the currency
+layer — **DINO is the coin, CROC is the token, GAT is governance.** The economy
+runs locally in the app today; the on-chain deployment is in progress (see
+[The economy](#the-economy--in-progress-not-live-on-chain-yet)).
+
+## Contents
+
+- [How easy is it?](#how-easy-is-it)
+- [Screenshots](#screenshots)
+- [What it does](#what-it-does)
+- [The economy](#the-economy--in-progress-not-live-on-chain-yet)
+- [Status](#status--honest)
+- [Quick start](#quick-start)
+- [Documentation](#documentation)
+- [Development](#development)
+- [Contributing & security](#contributing--security)
+- [License](#license)
 
 ## How easy is it?
 
-Gatorrent does one simple thing: you give it something to download — a torrent, a YouTube video, a SoundCloud track — and it downloads it. You don't need an account, you don't set anything up, and you don't leave the app to find things. Open it, add a link, watch it download. That's the whole idea.
+You give it something to download — a torrent, a YouTube video, a SoundCloud
+track — and it downloads it. No account needed to download, nothing to set up
+first, and no leaving the app to find things.
 
-1. **Open it.** Run `./run.sh`. The app opens with your downloads on the left and a browser on the right. Nothing to configure first.
-2. **Add something.** Click **Add Torrent/Media To Download** and pick how: a magnet link (a link that points to a torrent), a `.torrent` file, a web link, or a folder. Or type what you want in the search bar — YouTube, SoundCloud, and more are right there — and add it from the results.
-3. **It downloads.** Progress, speed, and the number of peers (other people sharing the same file) show live on the download itself. When it finishes, it keeps seeding — sharing the file back to others — unless you stop it. Pause and resume work the same way: one click, nothing lost.
+1. **Open it.** Run `./run.sh`. Your downloads are on the left, a browser on
+   the right. Nothing to configure first.
+2. **Add something.** Click **Add Torrent/Media To Download** and pick how: a
+   magnet link, a `.torrent` file, a web link, or a folder. Or search YouTube
+   or SoundCloud right in the app and add from the results.
+3. **It downloads.** Progress, speed, and peer count update live on the
+   download itself. When it finishes it keeps seeding — sharing the file back
+   — unless you stop it. Pause and resume are one click, nothing lost.
 
-That's it. The browser is built in, so you can search YouTube or browse a site and download from there without switching apps. The player is built in too, so you can play what you downloaded without leaving Gatorrent. Settings are a few checkboxes (run at startup, notifications, seeding on by default) — nothing you have to learn.
+Settings are a few checkboxes (run at startup, notifications, seeding on by
+default). Set them once and forget them.
 
 ## Screenshots
 
-Screenshots are from Gatorrent V1.0.0 Alpha running on a Mac.
+*Gatorrent V1.0.0 Alpha running on a Mac.*
 
-![Main window — a torrent downloading](screenshots/01-downloading.jpg)
-*Your downloads, live. This is the main window: a torrent downloading at 35.8% with 199 peers, speed and progress updating on the row itself. You just watch it go.*
+<table>
+  <tr>
+    <td width="50%"><img src="screenshots/01-downloading.jpg" alt="Main window — a torrent downloading"><br><sub><b>Downloads, live.</b> Progress, speed, and peers on the row itself.</sub></td>
+    <td width="50%"><img src="screenshots/02-download-complete.jpg" alt="Download complete — 100% and seeding"><br><sub><b>Done — and seeding.</b> Finished downloads keep sharing back automatically.</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="screenshots/03-add-torrent.jpg" alt="Adding a torrent"><br><sub><b>Adding takes one click.</b> Magnet, .torrent file, web link, or folder.</sub></td>
+    <td width="50%"><img src="screenshots/04-youtube-search.jpg" alt="YouTube search inside the app"><br><sub><b>YouTube search in-app.</b> Real results, added straight to the queue.</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="screenshots/05-fresh-launch.png" alt="First launch — empty queue"><br><sub><b>First launch.</b> Empty queue, welcome screen, egg sections ready.</sub></td>
+    <td width="50%"><img src="screenshots/06-wallet.jpg" alt="Wallet menu"><br><sub><b>The wallet.</b> GAT balance, DINO and CROC, portfolio — one menu.</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="screenshots/07-seeding.jpg" alt="Seeding, live"><br><sub><b>Seeding, live.</b> Sharing back while still downloading.</sub></td>
+    <td width="50%"><img src="screenshots/08-browser.jpg" alt="Built-in browser"><br><sub><b>Built-in browser.</b> Browse and download in the same window.</sub></td>
+  </tr>
+</table>
 
-![Download complete — 100% and seeding](screenshots/02-download-complete.jpg)
-*Done — 100%, and now seeding. When a download finishes, Gatorrent keeps sharing it back automatically. You don't have to do anything.*
+<img src="screenshots/09-settings.jpg" alt="Settings" width="520">
 
-![Adding a torrent — one click](screenshots/03-add-torrent.jpg)
-*Adding takes one click. Magnet link, .torrent file, web link, or an existing folder — pick one from the menu and it starts.*
-
-![YouTube search inside the app](screenshots/04-youtube-search.jpg)
-*Search YouTube without leaving the app. Type it in, get real results with thumbnails, and add the video to download from there.*
-
-![First launch — empty queue, welcome screen](screenshots/05-fresh-launch.png)
-*First launch. An empty queue, the welcome screen, and the egg sections (DINO and CROC) ready. Nothing to set up before you start.*
-
-![Wallet menu](screenshots/06-wallet.jpg)
-*The wallet, one menu away. Check your GAT balance, look at your DINO and CROC tokens, or open your portfolio — all from the same menu.*
-
-![Seeding, live](screenshots/07-seeding.jpg)
-*Seeding, live. The download is at 81.5% and already sharing back, with speeds and session totals ticking in the bar at the bottom.*
-
-![Built-in browser](screenshots/08-browser.jpg)
-*The browser is built in. Any page renders inside Gatorrent, so you can browse and download in the same window.*
-
-![Settings](screenshots/09-settings.jpg)
-*Settings are just checkboxes. Run at startup, notifications, seeding on by default, dark theme, download folder, YouTube format. Set them once and forget them.*
+*Settings are just checkboxes.*
 
 ## What it does
 
-- **Torrents** — magnet links and `.torrent` files, with seeding. Proven live: a full Ubuntu ISO (5.82 GB) downloaded end-to-end on a Mac, 24% to 100%, then seeding, with real peers.
-- **YouTube** — single videos and whole playlists, downloaded in order and tracked in a manifest text file. A one-track playlist no longer aborts the whole download.
-- **SoundCloud** — single tracks and `/sets/` playlists. Sets used to fail end-to-end; they are fixed and download as a playlist.
-- **Built-in video player** — VLC-based, plus an integrated browser.
-- **Honest speed** — one canonical speed measurement through a triple buffer and a single-producer queue (SPSC ring). The number on screen is the real number; the old mixed-units / shared-timer corruption is fixed.
-- **Stays up** — the loader lock-up is fixed. Seeding progress is throttled, the session log rotates, siphons expire, and a 60-second `[HEALTH]` line reports widgets, workers, siphons and timings.
+| | |
+|---|---|
+| 🌊 **Torrents** | Magnet links and `.torrent` files, with seeding. Proven live on macOS: a full Ubuntu ISO (5.82 GB) downloaded end-to-end, then seeding with real peers. |
+| ▶️ **YouTube** | Single videos and whole playlists, downloaded in order and tracked in a manifest. |
+| 🎧 **SoundCloud** | Single tracks and `/sets/` playlists, downloaded as a playlist. |
+| 🎬 **Built-in player** | VLC-based video/audio player plus an integrated browser — play what you downloaded without leaving Gatorrent. |
+| 📈 **Honest speed** | One canonical speed measurement through a triple buffer and a single-producer queue (SPSC ring). The number on screen is the real number. |
+| 🛡️ **Stays up** | Loader lock-up fixed; seeding progress throttled; session log rotates; a 60-second `[HEALTH]` line reports widgets, workers, and timings. |
+| 🥚 **Creature economy** | Bandwidth → siphon → egg → hatch → croc or dino → redeem, stake, or crack for speed. Local today, on-chain in progress. |
 
-## The economy (being built — not live on-chain yet)
+## The economy — in progress, not live on-chain yet
 
-Bandwidth earns creatures. The loop, as designed: bandwidth → siphon → egg → hatch → croc or dino → redeem, stake, or crack for speed.
+Bandwidth earns creatures. The loop, as designed: **bandwidth → siphon → egg →
+hatch → croc or dino → redeem, stake, or crack for speed.**
 
-- **DINO — the coin.** Earned by seeding and uploading. DINO is the main one, treated as the coin. Token-first on Base; DINO gets its own chain and becomes a real coin later, if it takes off.
-- **CROC — the token.** Earned by downloading. Dinos and crocs are fungible — coin and token — not NFTs. They have no art, just emojis.
-- **GAT — governance.** Spent, not just held: crack eggs for speed, hatch and evolve, pay minting fees. Staking locks tokens; it does not remove supply, so it is not a sink.
+- **DINO — the coin.** Earned by seeding and uploading; the main one, treated
+  as the coin. Token-first on a low-cost chain; DINO gets its own chain and
+  becomes a real coin later, if it takes off.
+- **CROC — the token.** Earned by downloading. Dinos and crocs are fungible —
+  coin and token — not NFTs. They have no art, just emojis 🦖🐊.
+- **GAT — governance.** Spent, not just held: crack eggs for speed, hatch and
+  evolve, pay minting fees. Staking locks tokens; it does not remove supply.
 
-The pool is peer-to-peer — there is no central server. Each person's connection is enough to run the egging network, and participants verify each other from the pool, so the numbers are real, not self-reported. Even one user detected is a server pool to use from.
+The pool is peer-to-peer — there is no central server. Each participant's
+connection helps keep the network up, and participants verify each other from
+the pool, so the numbers are real, not self-reported.
 
-**Crypto status:** DINO, CROC and GAT deploy as our own tokens on Base (under $1 to deploy) by Dec 10, 2026. Not live yet — the economy in the app today is local. No price yet; in-game conversion rates are 1 DINO = 1 GAT and 1 CROC = 2.5 GAT, not market prices.
+> **Crypto status:** DINO, CROC, and GAT are being deployed as our own tokens
+> on a low-cost chain (target: **December 10, 2026**). **They are not live
+> on-chain yet** — the economy in the app today is local, and you cannot earn
+> real crypto with it today. There is no market price yet; the in-game
+> conversion rates (1 DINO = 1 GAT, 1 CROC = 2.5 GAT) are not market prices.
 
 ## Status — honest
 
-- Torrent downloads: proven live on macOS.
-- Speed, siphon and loader fixes: tested (speed ring 20/20, SoundCloud sets 27/27, loader fix 20/20 + smoke 10/10).
-- Media downloads (YouTube / SoundCloud): a YouTube single download is proven live on the new build (a 4K video, completed end-to-end). SoundCloud set end-to-end proof is still to come.
-- Spotify: coming via spotdl (a YouTube audio match to Spotify metadata — not Spotify's own audio, never lossless). Not implemented yet.
-- Windows: untested. macOS and Linux are the tested platforms.
+| Area | State |
+|---|---|
+| Torrent downloads | ✅ Proven live on macOS (full ISO, end-to-end, then seeding) |
+| YouTube downloads | ✅ Single download proven live on the current build (4K, end-to-end) |
+| SoundCloud sets | 🟡 Fixed and downloading as playlists; end-to-end proof still to come |
+| Speed / siphon / loader fixes | ✅ Tested (speed ring 20/20, SoundCloud sets 27/27, loader fix 20/20 + smoke 10/10) |
+| Spotify | ⏳ Coming via spotdl (YouTube audio matched to Spotify metadata — not Spotify's own audio). Not implemented yet |
+| DINO / CROC / GAT on-chain | ⏳ In progress, target December 10, 2026. Local economy only today |
+| Windows | ⚠️ Untested. macOS and Linux are the tested platforms |
 
-## Run it
+## Quick start
 
 ### Requirements
 
-- Python 3.11+ (3.13 on the Mac build)
-- VLC media player (the video player needs it)
-- yt-dlp on your PATH (media downloads are hard-gated on it)
-- ffmpeg (for audio conversion)
+- **Python 3.11+** (3.13 on the Mac build)
+- **VLC** media player (the built-in player needs it)
+- **yt-dlp** on your `PATH` (media downloads are hard-gated on it)
+- **ffmpeg** (audio conversion)
 
-### Quick start
+### Run it
 
 ```bash
 git clone https://github.com/GareBear99/gatorrent.git
@@ -96,23 +155,29 @@ pip install -r requirements.txt
 ./run.sh
 ```
 
-`./run.sh` is the one supported launch path. It finds `./venv`, `../venv`, or falls back to system `python3`.
+`./run.sh` is the one supported launch path. It finds `./venv`, `../venv`, or
+falls back to system `python3`.
 
-### macOS notes
+### Platform notes
 
-- Install VLC from https://www.videolan.org/vlc/ (or `brew install --cask vlc`). The app looks for `/Applications/VLC.app`.
-- yt-dlp must be on your PATH (`pip install yt-dlp` in the venv, or `brew install yt-dlp`).
+- **macOS** — install VLC from [videolan.org](https://www.videolan.org/vlc/)
+  (or `brew install --cask vlc`); the app looks for `/Applications/VLC.app`.
+  yt-dlp via `pip install yt-dlp` in the venv, or `brew install yt-dlp`.
+- **Linux** — install VLC and dev headers via your package manager, e.g.
+  Ubuntu/Debian: `sudo apt-get install vlc python3-dev python3-pip`.
+  yt-dlp must be on your `PATH`.
+- **Windows** — untested, and no Windows launcher is shipped yet. Do not
+  assume it works there.
 
-### Linux notes
+## Documentation
 
-- Install VLC and dev headers via your package manager, e.g. Ubuntu/Debian: `sudo apt-get install vlc python3-dev python3-pip`.
-- yt-dlp must be on your PATH.
+Design and implementation notes live alongside the code. Start with the
+[documentation index](docs/README.md), which groups them by area — downloads,
+the economy, the player/browser, and operations. The
+[changelog](CHANGELOG.md) records what changed, and
+[ARCHITECTURE.md](ARCHITECTURE.md) describes how the pieces fit together.
 
-### Windows
-
-Untested. No Windows launcher is shipped yet, and Windows has not been verified. Do not assume it works there.
-
-## File layout
+## Project layout
 
 ```
 Main.py                    # the application
@@ -121,13 +186,14 @@ download_speed_manager.py  # owns the speed ring; boost + rate limits
 egging_siphon_system.py    # the siphon (bandwidth -> egg progress)
 dino_croc_economics.py     # DINO/CROC/GAT economy (local for now)
 GAT_Coin/                  # wallet / GAT system
-screenshots/               # app screenshots (see Screenshots above)
+screenshots/               # app screenshots (see above)
+docs/                      # documentation index
 run.sh                     # the launch script
 requirements.txt           # Python dependencies
 Art/                       # logo, icons, sounds
 ```
 
-## Development / verification
+## Development
 
 ```bash
 python3 -m py_compile Main.py
@@ -136,6 +202,20 @@ python3 test_loader_lockup_fix.py   # 20 tests
 python3 smoke_test.py               # live headless launch, 10 checks
 ```
 
+## Contributing & security
+
+Bug reports and feature ideas are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
+Found a security issue? Please follow [SECURITY.md](SECURITY.md) instead of
+opening a public issue.
+
+## Support
+
+- **Landing page:** https://garebear99.github.io/Gatorrent/
+- **Issues:** [github.com/GareBear99/gatorrent/issues](https://github.com/GareBear99/gatorrent/issues)
+- **Hub:** [TizWildin Entertainment Hub](https://garebear99.github.io/TizWildinEntertainmentHUB/)
+
 ## License
 
-Provided as-is for personal use.
+Provided as-is for personal use. No open-source license has been applied to
+this repository yet — if you want to reuse the code, please ask first via an
+issue.
