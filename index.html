@@ -117,6 +117,13 @@
     background:#17171c;border:1px solid var(--line);border-radius:6px;
     padding:2px 7px;font-size:13px;color:var(--purple-soft);
   }
+  .shots{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px}
+  .shots figure{
+    background:var(--card);border:1px solid var(--line);border-radius:14px;overflow:hidden;
+  }
+  .shots img{display:block;width:100%;height:auto}
+  .shots figcaption{padding:14px 16px;color:var(--muted);font-size:14px;line-height:1.5}
+  .shots figcaption b{display:block;color:var(--text);font-size:15px;margin-bottom:2px}
   footer{
     border-top:1px solid var(--line);padding:32px 0 44px;text-align:center;color:var(--muted);font-size:14px;
   }
@@ -188,6 +195,51 @@
   </div>
 </section>
 
+<section>
+  <div class="wrap">
+    <h2>How <span class="g">easy</span> is it?</h2>
+    <p class="sub">Open it, add a link, it downloads. No account, no setup, nothing to learn. Here is what that looks like, step by step. Screenshots are from Gatorrent V1.0.0 Alpha running on a Mac.</p>
+    <div class="shots">
+      <figure>
+        <img src="screenshots/05-fresh-launch.png" alt="Gatorrent at first launch — empty queue and welcome screen">
+        <figcaption><b>1. Open it</b>First launch: an empty queue and the welcome screen. Nothing to set up before you start.</figcaption>
+      </figure>
+      <figure>
+        <img src="screenshots/03-add-torrent.jpg" alt="Adding a torrent — magnet link, .torrent file, web link, or folder">
+        <figcaption><b>2. Add something</b>One click: magnet link, .torrent file, web link, or an existing folder. Or search in the bar above it.</figcaption>
+      </figure>
+      <figure>
+        <img src="screenshots/01-downloading.jpg" alt="A torrent downloading — progress, speed, and peers live on the row">
+        <figcaption><b>3. It downloads</b>Progress, speed, and peers show live on the download itself. You just watch it go.</figcaption>
+      </figure>
+      <figure>
+        <img src="screenshots/02-download-complete.jpg" alt="Download complete — 100 percent and seeding">
+        <figcaption><b>Done — 100%, now seeding</b>When a download finishes, Gatorrent keeps sharing it back automatically. You do nothing.</figcaption>
+      </figure>
+      <figure>
+        <img src="screenshots/04-youtube-search.jpg" alt="YouTube search results inside Gatorrent">
+        <figcaption><b>Search YouTube without leaving</b>Type it in, get real results with thumbnails, and add the video to download from there.</figcaption>
+      </figure>
+      <figure>
+        <img src="screenshots/08-browser.jpg" alt="A web page rendered in Gatorrent's built-in browser">
+        <figcaption><b>The browser is built in</b>Any page renders inside Gatorrent, so you browse and download in the same window.</figcaption>
+      </figure>
+      <figure>
+        <img src="screenshots/06-wallet.jpg" alt="Wallet menu — GAT balance, DINO and CROC tokens, portfolio">
+        <figcaption><b>The wallet, one menu away</b>Check your GAT balance, look at your DINO and CROC tokens, or open your portfolio.</figcaption>
+      </figure>
+      <figure>
+        <img src="screenshots/07-seeding.jpg" alt="A download at 81.5 percent, seeding, with live speeds">
+        <figcaption><b>Seeding, live</b>Already sharing back while it downloads, with speeds and session totals ticking below.</figcaption>
+      </figure>
+      <figure>
+        <img src="screenshots/09-settings.jpg" alt="Settings dialog — a few checkboxes">
+        <figcaption><b>Settings are just checkboxes</b>Run at startup, notifications, seeding on by default, theme, download folder. Set once, forget.</figcaption>
+      </figure>
+    </div>
+  </div>
+</section>
+
 <section style="background:var(--bg2);border-top:1px solid var(--line);border-bottom:1px solid var(--line)">
   <div class="wrap">
     <h2>The <span class="g">economy</span></h2>
@@ -231,7 +283,7 @@
       </div>
       <div class="status-row">
         <span class="dot build"></span>
-        <div><b>Media downloads &mdash; real features, live proof in progress</b><span>YouTube single + playlist and SoundCloud single + sets are real code paths. End-to-end proof on the new build (including a 478-track playlist) is running now.</span></div>
+        <div><b>Media downloads &mdash; YouTube single proven live</b><span>A YouTube single download is proven live on the new build (a 4K video, completed end-to-end). SoundCloud set end-to-end proof is still to come.</span></div>
       </div>
       <div class="status-row">
         <span class="dot soon"></span>

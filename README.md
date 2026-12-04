@@ -4,7 +4,48 @@
 
 A torrent client with YouTube and SoundCloud downloads, an integrated video player, and a creature economy. **DINO is the coin, CROC is the token, GAT is governance.**
 
-Landing page: https://garebear99.github.io/gatorrent
+Landing page: https://garebear99.github.io/Gatorrent
+
+## How easy is it?
+
+Gatorrent does one simple thing: you give it something to download — a torrent, a YouTube video, a SoundCloud track — and it downloads it. You don't need an account, you don't set anything up, and you don't leave the app to find things. Open it, add a link, watch it download. That's the whole idea.
+
+1. **Open it.** Run `./run.sh`. The app opens with your downloads on the left and a browser on the right. Nothing to configure first.
+2. **Add something.** Click **Add Torrent/Media To Download** and pick how: a magnet link (a link that points to a torrent), a `.torrent` file, a web link, or a folder. Or type what you want in the search bar — YouTube, SoundCloud, and more are right there — and add it from the results.
+3. **It downloads.** Progress, speed, and the number of peers (other people sharing the same file) show live on the download itself. When it finishes, it keeps seeding — sharing the file back to others — unless you stop it. Pause and resume work the same way: one click, nothing lost.
+
+That's it. The browser is built in, so you can search YouTube or browse a site and download from there without switching apps. The player is built in too, so you can play what you downloaded without leaving Gatorrent. Settings are a few checkboxes (run at startup, notifications, seeding on by default) — nothing you have to learn.
+
+## Screenshots
+
+Screenshots are from Gatorrent V1.0.0 Alpha running on a Mac.
+
+![Main window — a torrent downloading](screenshots/01-downloading.jpg)
+*Your downloads, live. This is the main window: a torrent downloading at 35.8% with 199 peers, speed and progress updating on the row itself. You just watch it go.*
+
+![Download complete — 100% and seeding](screenshots/02-download-complete.jpg)
+*Done — 100%, and now seeding. When a download finishes, Gatorrent keeps sharing it back automatically. You don't have to do anything.*
+
+![Adding a torrent — one click](screenshots/03-add-torrent.jpg)
+*Adding takes one click. Magnet link, .torrent file, web link, or an existing folder — pick one from the menu and it starts.*
+
+![YouTube search inside the app](screenshots/04-youtube-search.jpg)
+*Search YouTube without leaving the app. Type it in, get real results with thumbnails, and add the video to download from there.*
+
+![First launch — empty queue, welcome screen](screenshots/05-fresh-launch.png)
+*First launch. An empty queue, the welcome screen, and the egg sections (DINO and CROC) ready. Nothing to set up before you start.*
+
+![Wallet menu](screenshots/06-wallet.jpg)
+*The wallet, one menu away. Check your GAT balance, look at your DINO and CROC tokens, or open your portfolio — all from the same menu.*
+
+![Seeding, live](screenshots/07-seeding.jpg)
+*Seeding, live. The download is at 81.5% and already sharing back, with speeds and session totals ticking in the bar at the bottom.*
+
+![Built-in browser](screenshots/08-browser.jpg)
+*The browser is built in. Any page renders inside Gatorrent, so you can browse and download in the same window.*
+
+![Settings](screenshots/09-settings.jpg)
+*Settings are just checkboxes. Run at startup, notifications, seeding on by default, dark theme, download folder, YouTube format. Set them once and forget them.*
 
 ## What it does
 
@@ -31,7 +72,7 @@ The pool is peer-to-peer — there is no central server. Each person's connectio
 
 - Torrent downloads: proven live on macOS.
 - Speed, siphon and loader fixes: tested (speed ring 20/20, SoundCloud sets 27/27, loader fix 20/20 + smoke 10/10).
-- Media downloads (YouTube / SoundCloud): real code paths; live end-to-end proof on the new build is in progress.
+- Media downloads (YouTube / SoundCloud): a YouTube single download is proven live on the new build (a 4K video, completed end-to-end). SoundCloud set end-to-end proof is still to come.
 - Spotify: coming via spotdl (a YouTube audio match to Spotify metadata — not Spotify's own audio, never lossless). Not implemented yet.
 - Windows: untested. macOS and Linux are the tested platforms.
 
@@ -80,6 +121,7 @@ download_speed_manager.py  # owns the speed ring; boost + rate limits
 egging_siphon_system.py    # the siphon (bandwidth -> egg progress)
 dino_croc_economics.py     # DINO/CROC/GAT economy (local for now)
 GAT_Coin/                  # wallet / GAT system
+screenshots/               # app screenshots (see Screenshots above)
 run.sh                     # the launch script
 requirements.txt           # Python dependencies
 Art/                       # logo, icons, sounds
