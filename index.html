@@ -90,6 +90,14 @@
   .coin h3{font-size:22px;margin-bottom:4px}
   .coin .role{color:var(--purple-soft);font-weight:600;font-size:14px;margin-bottom:10px}
   .coin p{color:var(--muted);font-size:15px}
+  .pool-stats{margin-top:24px;border:1px solid var(--purple);border-radius:14px;background:linear-gradient(160deg,var(--bg2) 0%,#2e2444 100%);padding:24px}
+  .pool-stats h3{font-size:20px;margin-bottom:6px}
+  .pool-stats .note{color:var(--muted);font-size:14px;margin-top:14px}
+  .stat-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px;margin-top:16px}
+  .stat{background:rgba(23,23,28,.55);border:1px solid var(--line);border-radius:12px;padding:16px}
+  .stat .label{font-size:12px;font-weight:800;letter-spacing:1px;text-transform:uppercase;color:var(--purple-soft);margin-bottom:6px}
+  .stat .value{font-size:17px;font-weight:700;margin-bottom:4px}
+  .stat p{color:var(--muted);font-size:14px}
   .status{border:1px solid var(--line);border-radius:14px;overflow:hidden}
   .status-row{
     display:flex;gap:14px;align-items:flex-start;padding:16px 20px;
@@ -265,6 +273,19 @@
       </div>
     </div>
     <p class="sub" style="margin-top:20px;margin-bottom:0">The loop, as designed: bandwidth &rarr; siphon &rarr; egg &rarr; hatch &rarr; croc or dino &rarr; redeem, stake, or crack for speed. The pool is peer-to-peer &mdash; there is no central server. Each person&rsquo;s connection is enough to run the egging network, and participants verify each other from the pool, so the numbers are real, not self-reported. Even one user detected is a server pool to use from.</p>
+    <div class="pool-stats">
+      <h3>Server connection &amp; bandwidth stats</h3>
+      <p class="sub" style="margin-bottom:0">There is no central server to measure. The server is the pool: whoever is online contributes their connection, and the pooled connection is what keeps Gatorrent up.</p>
+      <div class="stat-grid">
+        <div class="stat"><div class="label">Server pool</div><div class="value">Peer-to-peer</div><p>No central server. Each online participant&rsquo;s connection joins the pool.</p></div>
+        <div class="stat"><div class="label">Connection point</div><div class="value">The pooled users</div><p>All contributed connections pool together at once. Even one user detected is a server pool to use from.</p></div>
+        <div class="stat"><div class="label">Bandwidth tracked</div><div class="value">Up, down &amp; siphon</div><p>Upload and seeding, download, and siphon contribution are tracked per participant and pooled.</p></div>
+        <div class="stat"><div class="label">Speed measurement</div><div class="value">One honest number</div><p>Mbps = bytes/sec &times; 8 / 1,000,000, through a triple buffer and single-producer queue &mdash; no mixed units, no shared timer.</p></div>
+        <div class="stat"><div class="label">Session totals</div><div class="value">Bytes, peers, seeding</div><p>Session upload/download totals, connected peers, and seeding state show live on each download in the app.</p></div>
+        <div class="stat"><div class="label">Verification</div><div class="value">Pool-verified</div><p>Participants verify each other from the pool, so bandwidth numbers are real, not self-reported.</p></div>
+      </div>
+      <p class="note">Live pooled totals come from connected participants in the app. This page does not invent a live total when no pool feed is connected to it.</p>
+    </div>
   </div>
 </section>
 
