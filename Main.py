@@ -52,6 +52,14 @@ except ImportError:
 
 # DINO/CROC economics engine (wired to real speed by this fix; it
 # previously had no live-app caller at all -- only test code fed it).
+# Pooled server client: Live Network Status IS the pool connection.
+try:
+    from pool_client import start_pool_client
+    POOL_CLIENT_AVAILABLE = True
+except ImportError:
+    POOL_CLIENT_AVAILABLE = False
+    print("⚠️ Pool client not available")
+
 try:
     from dino_croc_economics import DinoEconomicsEngine
     ECONOMICS_AVAILABLE = True
@@ -107,6 +115,19 @@ try:
 except ImportError:
     POBW_CONSENSUS_AVAILABLE = False
     print("⚠️ POBW consensus integration not available")
+
+# In-app tutorial — Phase 1, Cloudworks-style onboarding (written tutorial
+# + guided action tour + first-load coach mark). See gatorrent_tutorial.py.
+try:
+    from gatorrent_tutorial import (
+        open_tutorial_dialog as _tutorial_open_dialog,
+        start_action_tour as _tutorial_start_tour,
+        show_coach_mark as _tutorial_show_coach_mark,
+    )
+    TUTORIAL_AVAILABLE = True
+except ImportError:
+    TUTORIAL_AVAILABLE = False
+    print("⚠️ Tutorial module not available")
 
 # Startup dependency checker
 def check_and_install_dependencies():
@@ -437,7 +458,7 @@ def load_config():
     ensure_dirs()
     if not os.path.exists(CONFIG_FILE):
         cfg = {
-            "favorites": [], "downloads": [], "trash": [], "first_run": True,
+            "favorites": [], "downloads": [], "trash": [], "first_run": True, "coach_mark_done": False,
             "run_at_startup": True, "notifications_default": True,
             "theme":"dark", "paypal_link":"YOUR_PAYPAL_LINK_HERE",
             "trash_all_copies": False, "download_path": DEFAULT_DOWNLOADS,
@@ -457,7 +478,7 @@ def load_config():
         except OSError:
             log_event(f"[WARNING] Corrupt config could not be moved aside ({e})")
         cfg = {
-            "favorites": [], "downloads": [], "trash": [], "first_run": True,
+            "favorites": [], "downloads": [], "trash": [], "first_run": True, "coach_mark_done": False,
             "run_at_startup": True, "notifications_default": True,
             "theme":"dark", "paypal_link":"YOUR_PAYPAL_LINK_HERE",
             "trash_all_copies": False, "download_path": DEFAULT_DOWNLOADS,
@@ -470,6 +491,10 @@ def load_config():
     # Ensure trash key exists for backwards compatibility
     if "trash" not in cfg:
         cfg["trash"] = []
+    # Tutorial coach mark (Phase 1): show-once flag for configs written
+    # before the tutorial existed.
+    if "coach_mark_done" not in cfg:
+        cfg["coach_mark_done"] = False
     return cfg
 
 def save_config(cfg):
@@ -12883,17 +12908,39 @@ class GatorrentApp(QtWidgets.QWidget):
         # Row 1: Settings + Premium + Browser + Donate
         row1 = QtWidgets.QHBoxLayout()
         self.settings_btn = QtWidgets.QPushButton("Settings")
+        self.settings_btn.setObjectName("SettingsButton")
         self.settings_btn.clicked.connect(self.open_settings)
         row1.addWidget(self.settings_btn, 1)
 
+        # Tutorial button (Phase 1 onboarding: written tutorial)
+        self.tutorial_btn = QtWidgets.QPushButton("📖 Tutorial")
+        self.tutorial_btn.setObjectName("TutorialButton")
+        self.tutorial_btn.setToolTip("Open the Gatorrent tutorial — from first open to your first download")
+        self.tutorial_btn.clicked.connect(self.open_tutorial)
+        row1.addWidget(self.tutorial_btn, 1)
+
+        # Guided tour button (green ▶, Phase 1 onboarding: action tour)
+        self.tour_btn = QtWidgets.QPushButton("▶")
+        self.tour_btn.setObjectName("TourButton")
+        self.tour_btn.setFixedWidth(48)
+        self.tour_btn.setToolTip("Start the guided action tour")
+        self.tour_btn.setStyleSheet(
+            "QPushButton { background-color: #2e7d32; color: white; font-weight: bold; }"
+            "QPushButton:hover { background-color: #388e3c; }"
+        )
+        self.tour_btn.clicked.connect(self.start_action_tour)
+        row1.addWidget(self.tour_btn, 0)
+
         # Premium button
         self.premium_btn = QtWidgets.QPushButton("💎 Premium")
+        self.premium_btn.setObjectName("PremiumButton")
         self.premium_btn.setToolTip("Premium subscription - boost egging power and remove ads")
         self.premium_btn.clicked.connect(self.open_premium_dialog)
         row1.addWidget(self.premium_btn, 1)
 
         # GAT Coin button
         self.gat_coin_btn = QtWidgets.QPushButton("💎")
+        self.gat_coin_btn.setObjectName("GatCoinButton")
         self.gat_coin_btn.setFixedWidth(48)
         self.gat_coin_btn.setToolTip("GAT Coin Wallet System")
         self.gat_coin_btn.clicked.connect(self.open_gat_coin_system)
@@ -12901,12 +12948,14 @@ class GatorrentApp(QtWidgets.QWidget):
 
         # Website Link button
         self.website_link_btn = QtWidgets.QPushButton("🔗")
+        self.website_link_btn.setObjectName("WebsiteLinkButton")
         self.website_link_btn.setFixedWidth(48)
         self.website_link_btn.setToolTip("Link to Website for Egg Collection")
         self.website_link_btn.clicked.connect(self.show_website_linking)
         row1.addWidget(self.website_link_btn, 0)
 
         self.donate_btn = QtWidgets.QPushButton("💰")
+        self.donate_btn.setObjectName("DonateButton")
         self.donate_btn.setFixedWidth(48)
         self.donate_btn.setToolTip("Support Gatorrent Development")
         self.donate_btn.clicked.connect(self.show_donate_dropdown)
@@ -12930,6 +12979,7 @@ class GatorrentApp(QtWidgets.QWidget):
 
         # Selection controls
         self.select_all_btn = QtWidgets.QPushButton("Select All")
+        self.select_all_btn.setObjectName("SelectAllButton")
         self.select_all_btn.setToolTip("Select all items in the queue")
         self.select_all_btn.clicked.connect(self.select_all_torrents)
         row2.addWidget(self.select_all_btn, 0)
@@ -12944,12 +12994,14 @@ class GatorrentApp(QtWidgets.QWidget):
 
         # Favorites star button
         self.favorites_btn = QtWidgets.QPushButton("★")
+        self.favorites_btn.setObjectName("FavoritesButton")
         self.favorites_btn.setToolTip("Favorites")
         self.favorites_btn.setFixedWidth(40)
         self.favorites_btn.clicked.connect(self.show_favorites)
         search_row.addWidget(self.favorites_btn)
 
         self.search_bar = QtWidgets.QLineEdit()
+        self.search_bar.setObjectName("SearchBar")
         self.search_bar.setPlaceholderText("Search torrents, YouTube Playlist/Video, SoundCloud, Spotify, Instagram, TikTok, Facebook...")
         self.search_bar.returnPressed.connect(self.search_google)  # Enter key triggers Google search in browser
         search_row.addWidget(self.search_bar, 1)
@@ -12957,6 +13009,7 @@ class GatorrentApp(QtWidgets.QWidget):
         # Search buttons on right side of search bar
         # IMDb button 🎬
         self.imdb_btn = QtWidgets.QPushButton("🎬")
+        self.imdb_btn.setObjectName("ImdbButton")
         self.imdb_btn.setFixedWidth(40)
         self.imdb_btn.setToolTip("Search IMDb in integrated browser")
         self.imdb_btn.clicked.connect(self.search_imdb)
@@ -12964,6 +13017,7 @@ class GatorrentApp(QtWidgets.QWidget):
 
         # YouTube button ▶️
         self.yt_btn = QtWidgets.QPushButton("▶️")
+        self.yt_btn.setObjectName("YouTubeButton")
         self.yt_btn.setFixedWidth(40)
         self.yt_btn.setToolTip("Search YouTube in integrated browser")
         self.yt_btn.clicked.connect(self.search_youtube)
@@ -12971,6 +13025,7 @@ class GatorrentApp(QtWidgets.QWidget):
 
         # Pirate Bay button ☠️
         self.pb_btn = QtWidgets.QPushButton("☠️")
+        self.pb_btn.setObjectName("PirateBayButton")
         self.pb_btn.setFixedWidth(40)
         self.pb_btn.setToolTip("Search Pirate Bay in integrated browser")
         self.pb_btn.clicked.connect(self.search_pirate_bay)
@@ -12978,6 +13033,7 @@ class GatorrentApp(QtWidgets.QWidget):
 
         # Google search button 🔍
         self.search_btn = QtWidgets.QPushButton("🔍")
+        self.search_btn.setObjectName("GoogleSearchButton")
         self.search_btn.setFixedWidth(40)
         self.search_btn.setToolTip("Google Search in integrated browser")
         self.search_btn.clicked.connect(self.search_google)
@@ -12989,6 +13045,7 @@ class GatorrentApp(QtWidgets.QWidget):
         add_row = QtWidgets.QHBoxLayout()
 
         self.add_btn = QtWidgets.QPushButton("➕ Add Torrent/Media To Download")
+        self.add_btn.setObjectName("AddTorrentButton")
         self.add_btn.setToolTip("Add torrents, magnet links, or media from YouTube, SoundCloud, Spotify, Instagram, TikTok, Facebook")
         self.add_menu = QtWidgets.QMenu(self)
 
@@ -13007,6 +13064,7 @@ class GatorrentApp(QtWidgets.QWidget):
 
         # Row 5: Queue label
         self.queue_label = QtWidgets.QLabel("Active Queue: 0/5 | Total: 0")
+        self.queue_label.setObjectName("QueueLabel")
         outer.addWidget(self.queue_label)
 
         # Selection stats label
@@ -13017,6 +13075,7 @@ class GatorrentApp(QtWidgets.QWidget):
 
         # Middle scroll area
         self.scroll_area = QScrollArea()
+        self.scroll_area.setObjectName("DownloadListScrollArea")
         self.scroll_area.setWidgetResizable(True)
         self.scroll_widget = QtWidgets.QWidget()
         self.list_area = QtWidgets.QVBoxLayout(self.scroll_widget)
@@ -13026,6 +13085,7 @@ class GatorrentApp(QtWidgets.QWidget):
         # Bottom controls
         bottom = QtWidgets.QHBoxLayout()
         self.trash_btn = QtWidgets.QPushButton("🗑")
+        self.trash_btn.setObjectName("TrashButton")
         self.trash_btn.setToolTip("Open trash and logs")
         self.trash_btn.clicked.connect(self.open_trash)
         bottom.addWidget(self.trash_btn)
@@ -13580,6 +13640,7 @@ class GatorrentApp(QtWidgets.QWidget):
         """Setup live network status widget"""
         # Network status frame (store reference for theme updates)
         self.network_frame = QtWidgets.QFrame()
+        self.network_frame.setObjectName("NetworkStatusFrame")
         self.network_frame.setFrameStyle(QtWidgets.QFrame.StyledPanel)
         # Note: Styling applied by apply_theme_to_network_status()
 
@@ -13677,6 +13738,19 @@ class GatorrentApp(QtWidgets.QWidget):
             'siphon_contributed': 0.0,
             'last_update': time.time()
         }
+
+        # Start the pool connection: this client joins the server pool
+        # (opt-in, 5 Mbps cap) and Live Network Status reports it.
+        self.pool_client = None
+        if POOL_CLIENT_AVAILABLE:
+            try:
+                self.pool_client = start_pool_client(getattr(self, 'cfg', {}) or {})
+                _ps = self.pool_client.stats()
+                log_event(f"[POOL] connected={_ps['pool_connected']} "
+                          f"trust={_ps['trust_configured']} "
+                          f"peers={_ps['pool_peers_online']} cap={_ps['cap_mbps']}Mbps")
+            except Exception as e:
+                log_event(f"[POOL] start failed: {e}")
 
         # Start network monitoring timer
         self.network_timer = QtCore.QTimer()
@@ -13995,6 +14069,33 @@ class GatorrentApp(QtWidgets.QWidget):
         checks. When no VPS integration is configured there is nothing to
         check and the labels stay on their Disconnected default.
         """
+        # The server is the pool: status = pool connection, verified
+        # bytes only. No central server / localhost check anymore.
+        pool = getattr(self, 'pool_client', None)
+        if pool is not None:
+            try:
+                ps = pool.stats()
+                self.network_stats.update({
+                    'pool_connected': ps['pool_connected'],
+                    'pool_peers_online': ps['pool_peers_online'],
+                    'pool_verified_bytes_served': ps['verified_bytes_served'],
+                    'pool_trust_configured': ps['trust_configured'],
+                    'pool_credit': ps.get('credit', {}),
+                })
+                if not ps['pool_connected']:
+                    self._apply_server_status("🔌 Pool off", "Ping: --- ms", "#ff6b6b")
+                elif not ps['trust_configured']:
+                    self._apply_server_status(
+                        f"🔌 Pool ({ps['pool_peers_online']} peers, no trust config)",
+                        f"Cap: {ps['cap_mbps']:.0f} Mbps", "#ffd93d")
+                else:
+                    self._apply_server_status(
+                        f"🔌 Pool ({ps['pool_peers_online']} peers)",
+                        f"Verified: {ps['verified_mbps_avg']:.2f} Mbps avg",
+                        "#4ecdc4")
+                return
+            except Exception as e:
+                log_event(f"[POOL] status failed: {e}")
         if not getattr(self, 'vps_client_integration', None):
             self._apply_server_status("🔌 Disconnected", "Ping: --- ms", "#ff6b6b")
             return
@@ -15016,6 +15117,7 @@ class GatorrentApp(QtWidgets.QWidget):
             try:
                 # Create browser widget
                 self.browser_widget = QtWidgets.QWidget()
+                self.browser_widget.setObjectName("BrowserPane")
                 browser_layout = QtWidgets.QVBoxLayout(self.browser_widget)
                 browser_layout.setContentsMargins(5, 5, 5, 5)
 
@@ -17690,8 +17792,6 @@ class GatorrentApp(QtWidgets.QWidget):
 
     def open_settings(self):
         dlg = SettingsDialog(self); dlg.exec_()
-        if self.cfg.get("first_run",True):
-            self.show_tutorial(); self.cfg["first_run"]=False; save_config(self.cfg)
 
     # ---------- Trash ----------
     def open_trash(self):
@@ -18815,7 +18915,51 @@ class GatorrentApp(QtWidgets.QWidget):
     # ---------- Helpers ----------
     def status(self,msg,color="blue"):
         self.status_label.setText(msg); self.status_label.setStyleSheet(f"color:{color};"); log_event(f"[STATUS] {msg}")
-    def show_tutorial(self): QMessageBox.information(self,"Welcome","• Use + Add Magnet to add torrents.\n• Pause/Resume/Stop inside each torrent item.\n• Use Trash Bin to manage removed torrents.\n• Logs rotate each session.\n• Change theme in Settings.\n")
+    # ---------- In-app tutorial (Phase 1, Cloudworks-style) ----------
+    def open_tutorial(self):
+        """Open the written tutorial dialog (7 sections)."""
+        if not TUTORIAL_AVAILABLE:
+            QtWidgets.QMessageBox.information(self, "Tutorial", "The tutorial is not available in this build.")
+            return
+        _tutorial_open_dialog(self)
+
+    def start_action_tour(self):
+        """Start the guided action tour (19 steps over the live UI)."""
+        if not TUTORIAL_AVAILABLE:
+            QtWidgets.QMessageBox.information(self, "Tutorial", "The guided tour is not available in this build.")
+            return
+        _tutorial_start_tour(self)
+
+    def maybe_show_first_run_onboarding(self):
+        """First-run onboarding (Phase 1): coach mark on ➕ Add Torrent.
+
+        Only for brand-new users (first_run True). Existing users
+        (first_run False) already saw the old box — don't force the
+        coach mark on them; the Tutorial / ▶ buttons are always there.
+        No auto-download: bandwidth is the user's, the choice is theirs.
+        """
+        if not TUTORIAL_AVAILABLE:
+            return
+        if not self.cfg.get("first_run", True):
+            return
+        if self.cfg.get("coach_mark_done", False):
+            self.cfg["first_run"] = False
+            save_config(self.cfg)
+            return
+        # Don't pop the coach mark over a modal dialog (e.g. Settings
+        # opened within the first second) — retry shortly.
+        if QtWidgets.QApplication.activeModalWidget() is not None:
+            QtCore.QTimer.singleShot(1000, self.maybe_show_first_run_onboarding)
+            return
+        # Mark first_run False now so the old path can never fire again.
+        self.cfg["first_run"] = False
+        save_config(self.cfg)
+        _tutorial_show_coach_mark(self, on_dismiss=self._on_coach_mark_done)
+
+    def _on_coach_mark_done(self):
+        """Coach mark dismissed (Got it, or the user used ➕ Add)."""
+        self.cfg["coach_mark_done"] = True
+        save_config(self.cfg)
     def toggle_notifications(self):
         self.notifications_enabled=self.notify_btn.isChecked()
         self.update_bell_visual()
@@ -19331,26 +19475,31 @@ class DownloadItem(QtWidgets.QFrame):
         # Buttons row
         btns = QtWidgets.QHBoxLayout()
         self.pause_btn = QtWidgets.QPushButton("⏸ Pause")
+        self.pause_btn.setObjectName("PauseButton")
         self.pause_btn.setToolTip("Pause download")
         self.pause_btn.clicked.connect(self.pause)
         btns.addWidget(self.pause_btn)
 
         self.resume_btn = QtWidgets.QPushButton("⏵ Resume")
+        self.resume_btn.setObjectName("ResumeButton")
         self.resume_btn.setToolTip("Resume download")
         self.resume_btn.clicked.connect(self.resume)
         btns.addWidget(self.resume_btn)
 
         self.stop_btn = QtWidgets.QPushButton("⏹ Stop")
+        self.stop_btn.setObjectName("StopButton")
         self.stop_btn.setToolTip("Stop download")
         self.stop_btn.clicked.connect(self.stop)
         btns.addWidget(self.stop_btn)
 
         self.verify_btn = QtWidgets.QPushButton("✓ Verify")
+        self.verify_btn.setObjectName("VerifyButton")
         self.verify_btn.setToolTip("Verify file integrity and re-download corrupted pieces")
         self.verify_btn.clicked.connect(self.verify_torrent)
         btns.addWidget(self.verify_btn)
 
         self.play_btn = QtWidgets.QPushButton("▶ Play")
+        self.play_btn.setObjectName("PlayButton")
         self.play_btn.setToolTip("Play downloaded files")
         self.play_btn.clicked.connect(self.show_files_menu)
         btns.addWidget(self.play_btn)
@@ -21928,6 +22077,11 @@ if __name__=="__main__":
         w.setWindowTitle("Gatorrent - FULL TEST MODE")
 
     w.show()
+
+    # First-run onboarding (Phase 1 tutorial): coach mark on first run.
+    # Not in test mode (the coach mark would block automated checks).
+    if "--test" not in sys.argv and "--full-test" not in sys.argv:
+        QtCore.QTimer.singleShot(1200, w.maybe_show_first_run_onboarding)
 
     # Trigger auto-resume after UI is shown
     if hasattr(w, 'pending_auto_resume') and w.pending_auto_resume:

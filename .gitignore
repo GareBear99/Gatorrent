@@ -23,3 +23,5 @@ Thumbs.db
 torrent_states/
 downloads/
 media_list.txt
+tokens/node_modules/
+.env
