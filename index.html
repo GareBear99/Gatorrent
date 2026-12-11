@@ -291,8 +291,10 @@ window.GATORRENT_GOOGLE_ADS = {
     <p class="sub">Server connection &amp; bandwidth stats, detected from the pool itself &mdash; signed receipts and ping-verified clients only. If no seed is publishing, or the feed goes stale, these read 0/stale. They are never estimated or invented.</p>
 <!-- Gatorrent public page: actual detected pool rates.
      Drop into index.html inside the "Server connection & bandwidth stats"
-     block. Polls same-origin pool-stats.json (written by
-     pool_stats_feed.py from signed receipts + ping-verified peers).
+     block. Polls the signed-heartbeat feed (Cloudflare Worker verifies
+     the owner certificate against the pinned root + the heartbeat
+     signature before storing; static page only reads sanitized JSON),
+     falling back to same-origin pool-stats.json.
      No feed / stale feed = detected rates shown as 0/stale, never invented. -->
 <style>
   .pool-live{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:14px;margin:18px 0}
@@ -302,6 +304,8 @@ window.GATORRENT_GOOGLE_ADS = {
   .pool-live-note{color:var(--muted,#a9a9b8);font-size:14px}
 </style>
 <div class="pool-live" id="pool-live">
+  <div class="stat"><div class="num" id="pool-client-connected">No</div>
+    <div class="lbl">Client connected on the pool (fresh ping-verified heartbeat)</div></div>
   <div class="stat"><div class="num" id="pool-active-clients">0</div>
     <div class="lbl">Active clients detected in the pool</div></div>
   <div class="stat"><div class="num" id="pool-rate-current">0 Mbps</div>
@@ -324,6 +328,8 @@ window.GATORRENT_GOOGLE_ADS = {
   function render(feed) {
     var age = (Date.now() - Date.parse(feed.generated_at)) / 1000;
     var stale = !(age >= 0) || age > (feed.stale_after_seconds || 120);
+    var connected = !stale && feed.client_connected && (feed.active_clients || 0) >= 1;
+    set('pool-client-connected', connected ? 'Yes' : 'No');
     set('pool-active-clients', stale ? '0' : String(feed.active_clients || 0));
     set('pool-rate-current', fmt(stale ? 0 : (feed.verified_mbps_current || 0)) + ' Mbps');
     set('pool-rate-avg', fmt(stale ? 0 : (feed.verified_mbps_avg || 0)) + ' Mbps');
@@ -338,16 +344,23 @@ window.GATORRENT_GOOGLE_ADS = {
         + feed.generated_at + '. Mbps = bytes/sec × 8 / 1,000,000, '
         + 'from signed receipts and ping-verified clients only.';
   }
-  function poll() {
-    fetch('pool-stats.json?t=' + Date.now(), { cache: 'no-store' })
+  var FEEDS = [
+    'https://garebear-gatorrent-pool.admension.workers.dev/pool-stats.json',
+    'pool-stats.json'
+  ];
+  function tryFeed(i) {
+    if (i >= FEEDS.length) {
+      render({ generated_at: new Date(0).toISOString(),
+               stale_after_seconds: 0,
+               source: 'pool feed not reachable' });
+      return;
+    }
+    fetch(FEEDS[i] + '?t=' + Date.now(), { cache: 'no-store' })
       .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
       .then(render)
-      .catch(function () {
-        render({ generated_at: new Date(0).toISOString(),
-                 stale_after_seconds: 0,
-                 source: 'pool-stats.json not published yet' });
-      });
+      .catch(function () { tryFeed(i + 1); });
   }
+  function poll() { tryFeed(0); }
   poll();
   setInterval(poll, 15000);
 })();
