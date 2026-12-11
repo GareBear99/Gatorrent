@@ -12,10 +12,16 @@
     "mode": "synchronized"
   },
   "provider": {
-    "enabled": false,
+    "enabled": true,
     "load_timeout_seconds": 5
   },
-  "provider_creatives": [],
+  "provider_creatives": [
+    {
+      "id": "google-footer",
+      "text": "Advertisement",
+      "click_url": ""
+    }
+  ],
   "creatives": [
     {
       "id": "house-pool",
