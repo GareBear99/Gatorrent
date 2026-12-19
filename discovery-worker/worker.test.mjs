@@ -169,3 +169,23 @@ test("forged receipt refused, honest zero stats", async () => {
     body: JSON.stringify({receipt_body: canonical(body), receipt_signature: "00".repeat(64)})}));
   assert.equal((await r.json()).stored_count, 0);
 });
+test("rotating egress: bound re-announce lands via recent observed", async () => {
+  const f = await fixture();
+  // Placeholder from egress A teaches A; bound re-announce naming A
+  // arrives from egress B (different /64): must store, not drop.
+  let data = await (await f.sync({host: "127.0.0.1",
+    observed: "2606:54c1:1:14ed::1"})).json();
+  assert.equal(data.stored, false);
+  assert.deepEqual(data.observed, ["2606:54c1:1:14ed::1", 43123]);
+  data = await (await f.sync({host: "2606:54c1:1:14ed::1",
+    observed: "2606:54c1:1:cd8::2"})).json();
+  assert.equal(data.stored, true);
+  const stats = await (await f.room.fetch(
+    new Request("https://x/v1/pool-stats.json"))).json();
+  assert.equal(stats.active_clients, 1);
+  // A host this key never egressed from is still refused.
+  const other = await identity();
+  data = await (await f.sync({host: "1.1.1.1", observed: "8.8.8.8",
+    signer: other})).json();
+  assert.equal(data.stored, false);
+});

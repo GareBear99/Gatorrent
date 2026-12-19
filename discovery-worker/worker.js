@@ -24,6 +24,9 @@ const MAX_RECEIPTS = 20000;
 const CAP_MBPS_PER_CLIENT = 5;
 const SIPHON_PERCENT = 2;
 const LIVE_FLOW_MBPS = 0.111111;
+const OBSERVED_MEMORY_SECONDS = 600; // signed placeholder proves egress
+const MAX_OBSERVED_PEERS = 10000;
+const MAX_OBSERVED_HOSTS_PER_PEER = 8;
 
 function json(body, status = 200, extra = {}) {
   return new Response(JSON.stringify(body), {
@@ -148,6 +151,43 @@ export class DiscoveryRoom {
     this.rate = new Map();
     this.receipts = new Map(); this.receiptBytesTotal = 0;
     this.firstReceiptAt = null;
+    // peer -> Map(observed host -> seen epoch seconds). Egress can
+    // rotate per request (IPv6 /64 pools, VPN/proxy egress, dual-stack
+    // flips): the placeholder sync is signed by the peer key and its
+    // cf-connecting-ip is server-observed, so a bound re-announce
+    // naming that host is proven to be the peer's own address even
+    // when this request egresses from a different network. Without
+    // this, stored=false forever and pool stats stay at honest zero
+    // for a client that is actually linked.
+    this.observedByPeer = new Map();
+  }
+  rememberObserved(peer, observed, now) {
+    if (isPrivateOrLoopback(observed)) return;
+    let hosts = this.observedByPeer.get(peer);
+    if (!hosts) {
+      if (this.observedByPeer.size >= MAX_OBSERVED_PEERS) {
+        for (const [p, h] of this.observedByPeer) {
+          for (const [host, at] of h)
+            if (now - at > OBSERVED_MEMORY_SECONDS) h.delete(host);
+          if (!h.size) this.observedByPeer.delete(p);
+        }
+        if (this.observedByPeer.size >= MAX_OBSERVED_PEERS) return;
+      }
+      hosts = new Map(); this.observedByPeer.set(peer, hosts);
+    }
+    for (const [host, at] of hosts)
+      if (now - at > OBSERVED_MEMORY_SECONDS) hosts.delete(host);
+    hosts.set(observed, now);
+    while (hosts.size > MAX_OBSERVED_HOSTS_PER_PEER)
+      hosts.delete(hosts.keys().next().value);
+  }
+  recentlyObserved(peer, host, now) {
+    const hosts = this.observedByPeer.get(peer);
+    if (!hosts) return false;
+    for (const [seen, at] of hosts)
+      if (now - at <= OBSERVED_MEMORY_SECONDS &&
+          sameSourceNetwork(host, seen)) return true;
+    return false;
   }
   limited(key, max, nowMs) {
     // Hard bounds: at most MAX_RATE_KEYS keys, each holding at most
@@ -323,12 +363,16 @@ export class DiscoveryRoom {
     const allowPrivate = this.env.ALLOW_PRIVATE_PEERS === "1";
     let stored = false;
     const stale = this.certificate && ann.owner_epoch < this.certificate.epoch;
+    // Record this request's server-observed egress under the signed
+    // peer key before judging the bound host (see constructor note).
+    this.rememberObserved(ann.peer, observed, now);
     if (!allowPrivate && isPrivateOrLoopback(ann.host)) {
       // Placeholder/local announcement: teach the client its observed
       // public address, store nothing, and let it re-announce bound.
       if (!isPrivateOrLoopback(observed)) stored = false;
       else return json({ok: false, error: "private announcement refused"}, 400);
-    } else if (!sameSourceNetwork(ann.host, observed) && !allowPrivate) {
+    } else if (!allowPrivate && !sameSourceNetwork(ann.host, observed) &&
+               !this.recentlyObserved(ann.peer, ann.host, now)) {
       stored = false; // teach observed below; never store third-party host
     } else if (!stale) {
       for (const [peer, old] of this.peers) if (old.expires_at <= now) this.peers.delete(peer);

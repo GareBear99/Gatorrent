@@ -1334,7 +1334,6 @@ class PeerNode:
         opener = urllib.request.build_opener(_DiscoveryNoRedirect)
         for base in urls or ():
             url = str(base).rstrip("/") + "/v1/sync"
-            reannounced = False
             for _attempt in range(4):
                 cert = (self.trust.certificate.to_dict()
                         if self.trust and self.trust.certificate else None)
@@ -1360,6 +1359,9 @@ class PeerNode:
                         break
                     data = json.loads(raw.decode())
                 except urllib.error.HTTPError as e:
+                    self._last_discovery_sync = {
+                        "at": time.time(), "ok": False,
+                        "stored": False, "http_status": e.code}
                     # A definitive HTTP answer (400/401/403/404/413/
                     # 429/503...) will not change on immediate retry;
                     # retrying it only burns the rate budget. Only
@@ -1387,16 +1389,29 @@ class PeerNode:
                     found += self._merge_announcements(
                         announcements[:256], source_host=host)
                 observed = data.get("observed")
-                if (not reannounced and not data.get("stored")
+                # Record the outcome so a linked-but-not-stored client
+                # is diagnosable instead of silently reading as zero
+                # in public pool stats.
+                self._last_discovery_sync = {
+                    "at": time.time(), "ok": True,
+                    "stored": bool(data.get("stored")),
+                    "observed": observed,
+                    "peers_known": data.get("peers_known")}
+                if (not data.get("stored")
                         and isinstance(observed, list)
                         and len(observed) == 2
                         and _ip_or_none(observed[0]) is not None
                         and _ip_or_none(observed[0]).is_global
                         and self.public_host != observed[0]):
+                    # Re-announce bound to the observed host. Egress
+                    # can rotate per request (IPv6 /64 pools, VPN,
+                    # dual-stack), so this is allowed on every one of
+                    # the bounded attempts, not once: a single retry
+                    # whose own egress differs was dropped silently
+                    # and the client never landed in pool stats.
                     self.public_host = str(observed[0])
                     self._own_announcement = None
-                    reannounced = True
-                    continue  # re-announce once, bound to observed host
+                    continue
                 break
         self._discovery_cache_at = time.time()
         return sorted(set(found))
