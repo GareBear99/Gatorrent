@@ -63,7 +63,8 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-from pooled_server import CHUNK, Manifest, OwnerCertificate, sha256_hex
+from pooled_server import (CHUNK, Manifest, OwnerCertificate,
+                           _discovery_opener, sha256_hex)
 
 MAX_BUNDLE_FILE_BYTES = 512 * 1024 * 1024
 MAX_MANIFEST_BYTES = 1024 * 1024
@@ -165,7 +166,9 @@ class BootstrapBundle:
             self.base = validate_bootstrap_url(
                 location, allow_loopback_http)
             self.local_dir = None
-            self._opener = urllib.request.build_opener(_NoRedirect)
+            # certifi CA: frozen-build urllib default CA failed live
+            # 2026-12-19 (see pooled_server._discovery_opener)
+            self._opener = _discovery_opener()
         else:
             self.base = None
             self.local_dir = os.path.abspath(location)

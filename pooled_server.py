@@ -636,6 +636,41 @@ class _DiscoveryNoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+_discovery_ssl_context = None
+_discovery_ssl_context_tried = False
+
+
+def _discovery_opener():
+    """HTTPS opener with a CA bundle that exists in the frozen app.
+
+    Proven live 2026-12-19: the shipped Mac build's urllib default
+    CA path did not verify, so every discovery sync raised inside
+    sync_https, was caught as a transient error, retried, and the
+    client silently never announced (worker saw zero syncs from
+    Gary's client while system Python on the same Mac synced fine;
+    relaunching the old build with SSL_CERT_FILE pointed at its own
+    bundled certifi cacert.pem stored immediately). urllib does not
+    use certifi automatically, so wire it explicitly when present;
+    verification stays on either way."""
+    global _discovery_ssl_context, _discovery_ssl_context_tried
+    if not _discovery_ssl_context_tried:
+        _discovery_ssl_context_tried = True
+        try:
+            import certifi
+            import ssl
+            cafile = certifi.where()
+            if cafile and os.path.exists(cafile):
+                _discovery_ssl_context = ssl.create_default_context(
+                    cafile=cafile)
+        except Exception:
+            _discovery_ssl_context = None
+    if _discovery_ssl_context is not None:
+        return urllib.request.build_opener(
+            _DiscoveryNoRedirect,
+            urllib.request.HTTPSHandler(context=_discovery_ssl_context))
+    return urllib.request.build_opener(_DiscoveryNoRedirect)
+
+
 @dataclass
 class PeerAnnouncement:
     peer: str                    # peer public key hex
@@ -1331,7 +1366,7 @@ class PeerNode:
         count, certificate epoch, expiry, and announcement hosts are
         all bounded before anything is merged."""
         found = []
-        opener = urllib.request.build_opener(_DiscoveryNoRedirect)
+        opener = _discovery_opener()
         for base in urls or ():
             url = str(base).rstrip("/") + "/v1/sync"
             for _attempt in range(4):
@@ -1370,7 +1405,15 @@ class PeerNode:
                         time.sleep(0.25 * (_attempt + 1))
                         continue
                     break
-                except Exception:
+                except Exception as e:
+                    # Record the failure class: a TLS CA failure in
+                    # the frozen build once made every sync raise
+                    # here and vanish silently (2026-12-19).
+                    self._last_discovery_sync = {
+                        "at": time.time(), "ok": False,
+                        "stored": False,
+                        "error": type(e).__name__,
+                        "error_detail": str(e)[:200]}
                     # Bounded retry for transient edge disconnects; no
                     # heartbeat or retry storm (max 4 attempts/sync).
                     if _attempt < 3:
@@ -1395,6 +1438,7 @@ class PeerNode:
                 self._last_discovery_sync = {
                     "at": time.time(), "ok": True,
                     "stored": bool(data.get("stored")),
+                    "stored_reason": data.get("stored_reason"),
                     "observed": observed,
                     "peers_known": data.get("peers_known")}
                 if (not data.get("stored")
@@ -1686,7 +1730,7 @@ def publish_receipts_https(urls, receipts, timeout: float = 10.0) -> int:
                 str(base).rstrip("/") + "/v1/receipts", data=payload,
                 headers={"Content-Type": "application/json"}, method="POST")
             try:
-                opener = urllib.request.build_opener(_DiscoveryNoRedirect)
+                opener = _discovery_opener()
                 with opener.open(req, timeout=timeout) as resp:
                     data = json.loads(resp.read(65536) or b"{}")
                 stored += int(data.get("stored_count") or 0)
@@ -2186,7 +2230,7 @@ def fetch_discovery_bootstrap(url: str = DISCOVERY_BOOTSTRAP_URL,
                               timeout: float = 10.0) -> dict:
     req = urllib.request.Request(
         url, headers={"User-Agent": "Gatorrent-discovery/1"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _discovery_opener().open(req, timeout=timeout) as resp:
         raw = resp.read(16385)
     if len(raw) > 16384:
         raise ValueError("bootstrap too large")

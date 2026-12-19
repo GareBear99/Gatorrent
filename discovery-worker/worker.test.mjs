@@ -273,3 +273,26 @@ test("announce+receipt+cert survive DO eviction via storage", async () => {
   assert.equal(stats.pool_peers_known, 0);
   assert.equal(storage.map.has(`peer:${f.peer.pub}`), false);
 });
+test("sync diag proves stored:false reason without exposing addresses", async () => {
+  const f = await fixture();
+  let data = await (await f.sync({host: "127.0.0.1"})).json();
+  assert.equal(data.stored_reason, "placeholder_private_host");
+  data = await (await f.sync({host: "1.1.1.1"})).json();
+  assert.equal(data.stored_reason, "host_mismatch");
+  data = await (await f.sync({epoch: 0})).json();
+  assert.equal(data.stored, false);
+  assert.equal(data.stored_reason, "stale_epoch");
+  data = await (await f.sync()).json();
+  assert.equal(data.stored_reason, "stored");
+  const stats = await (await f.room.fetch(
+    new Request("https://x/v1/pool-stats.json"))).json();
+  assert.equal(stats.last_sync_diag.reason, "stored");
+  assert.equal(stats.last_sync_diag.ann_host_class, "v4_global");
+  assert.equal(stats.last_sync_diag.observed_class, "v4_global");
+  assert.equal(stats.sync_reason_counts.placeholder_private_host, 1);
+  assert.equal(stats.sync_reason_counts.host_mismatch, 1);
+  assert.equal(stats.sync_reason_counts.stale_epoch, 1);
+  const diagJson = JSON.stringify(stats.last_sync_diag);
+  assert.ok(!diagJson.includes("8.8.8.8"));
+  assert.ok(!diagJson.includes(f.peer.pub));
+});

@@ -123,6 +123,14 @@ function sameSourceNetwork(host, observed) {
   const a = expandIpv6(host), b = expandIpv6(observed);
   return !!(a && b && a.slice(0, 4).join(":") === b.slice(0, 4).join(":"));
 }
+function hostClass(host) {
+  // Diagnostic class only: never expose an address or peer key in
+  // pool stats. Family + global/private is enough to prove why a
+  // signed announce was or was not stored.
+  if (!isIp(host)) return "invalid";
+  const family = parseIpv6(host) ? "v6" : "v4";
+  return `${family}_${isPrivateOrLoopback(host) ? "private" : "global"}`;
+}
 function exactKeys(obj, keys) {
   return obj && typeof obj === "object" && !Array.isArray(obj) &&
     Object.keys(obj).length === keys.length && keys.every(k => Object.hasOwn(obj, k));
@@ -167,6 +175,11 @@ export class DiscoveryRoom {
     // this, stored=false forever and pool stats stay at honest zero
     // for a client that is actually linked.
     this.observedByPeer = new Map();
+    // Last sync outcome + fixed-key reason counts, persisted in meta.
+    // A linked client reading stored:false was previously
+    // indistinguishable from one that never reached the worker.
+    this.lastSyncDiag = null;
+    this.syncReasonCounts = {};
     this.storage = state?.storage ?? null;
     if (this.storage && state.blockConcurrencyWhile)
       state.blockConcurrencyWhile(async () => {
@@ -196,13 +209,31 @@ export class DiscoveryRoom {
       this.certificate = meta.certificate ?? null;
       this.receiptBytesTotal = meta.receiptBytesTotal || 0;
       this.firstReceiptAt = meta.firstReceiptAt ?? null;
+      this.lastSyncDiag = meta.lastSyncDiag ?? null;
+      this.syncReasonCounts = meta.syncReasonCounts || {};
     }
   }
   async persistMeta() {
     if (this.storage) await this.storage.put("meta", {
       certificate: this.certificate,
       receiptBytesTotal: this.receiptBytesTotal,
-      firstReceiptAt: this.firstReceiptAt});
+      firstReceiptAt: this.firstReceiptAt,
+      lastSyncDiag: this.lastSyncDiag,
+      syncReasonCounts: this.syncReasonCounts});
+  }
+  async recordSyncDiag(reason, ann, observed, now) {
+    this.lastSyncDiag = {
+      at: new Date(now * 1000).toISOString().replace(/\.\d+Z$/, "Z"),
+      reason,
+      ann_epoch: Number.isInteger(ann?.owner_epoch) ? ann.owner_epoch : null,
+      cert_epoch: this.certificate?.epoch ?? null,
+      ann_host_class: hostClass(ann?.host),
+      observed_class: hostClass(observed),
+      ann_port: Number.isInteger(ann?.port) ? ann.port : null,
+    };
+    this.syncReasonCounts[reason] =
+      Math.min((this.syncReasonCounts[reason] || 0) + 1, 1e9);
+    await this.persistMeta();
   }
   async prune(now) {
     const dead = [];
@@ -317,6 +348,8 @@ export class DiscoveryRoom {
       client_live_flow_mbps: active ? LIVE_FLOW_MBPS : 0,
       pool_siphon_flow_mbps: +(flow * SIPHON_PERCENT / 100).toFixed(6),
       trust_configured: !!this.env.ROOT_PUBLIC_HEX,
+      last_sync_diag: this.lastSyncDiag,
+      sync_reason_counts: this.syncReasonCounts,
     };
   }
   async acceptReceipt(request) {
@@ -412,17 +445,23 @@ export class DiscoveryRoom {
     const observed = request.headers.get("cf-connecting-ip") || "";
     const nowMs = Date.now(), now = nowMs / 1000;
     if (!isIp(observed)) return json({ok: false, error: "observed address unavailable"}, 400);
-    if (this.limited(`ip:${networkKey(observed)}`, RATE_MAX_PER_IP, nowMs))
-      return json({ok: false, error: "rate limited", retry_after_seconds: 60}, 429, {"Retry-After": "60"});
     const ann = body.announcement;
-    if (ann && typeof ann.peer === "string" && /^[0-9a-f]{64}$/.test(ann.peer) &&
-        this.limited(`peer:${ann.peer}`, RATE_MAX_PER_PEER, nowMs))
+    if (this.limited(`ip:${networkKey(observed)}`, RATE_MAX_PER_IP, nowMs)) {
+      await this.recordSyncDiag("rate_limited_ip", ann, observed, now);
       return json({ok: false, error: "rate limited", retry_after_seconds: 60}, 429, {"Retry-After": "60"});
+    }
+    if (ann && typeof ann.peer === "string" && /^[0-9a-f]{64}$/.test(ann.peer) &&
+        this.limited(`peer:${ann.peer}`, RATE_MAX_PER_PEER, nowMs)) {
+      await this.recordSyncDiag("rate_limited_peer", ann, observed, now);
+      return json({ok: false, error: "rate limited", retry_after_seconds: 60}, 429, {"Retry-After": "60"});
+    }
     if (body.owner_cert !== null) {
       if (!this.env.ROOT_PUBLIC_HEX)
         return json({ok: false, error: "root not configured"}, 503);
-      if (!await validCertificate(body.owner_cert, body.cert_signature, body.cert_body, this.env))
+      if (!await validCertificate(body.owner_cert, body.cert_signature, body.cert_body, this.env)) {
+        await this.recordSyncDiag("bad_owner_certificate", ann, observed, now);
         return json({ok: false, error: "bad owner certificate"}, 401);
+      }
       if (!this.certificate || body.owner_cert.epoch > this.certificate.epoch) {
         this.certificate = {...body.owner_cert, signature: body.cert_signature};
         const dead = [];
@@ -433,15 +472,20 @@ export class DiscoveryRoom {
         await this.persistMeta();
       }
     }
-    if (!await validAnnouncement(ann, body.announcement_signature, body.announcement_body, now))
+    if (!await validAnnouncement(ann, body.announcement_signature, body.announcement_body, now)) {
+      await this.recordSyncDiag("bad_announcement", ann, observed, now);
       return json({ok: false, error: "bad announcement"}, 401);
-    if (this.certificate && ann.peer === this.certificate.owner)
+    }
+    if (this.certificate && ann.peer === this.certificate.owner) {
       // Hostile/forged input: Gary never runs Gatorrent as owner,
       // so the offline signing key has no peer runtime, address, or
       // port to announce. Content moves peer-to-peer in the live pool;
+      await this.recordSyncDiag("owner_may_not_announce", ann, observed, now);
       return json({ok: false, error: "signing key may not announce"}, 403);
+    }
     const allowPrivate = this.env.ALLOW_PRIVATE_PEERS === "1";
     let stored = false;
+    let storedReason = "stale_epoch";
     const stale = this.certificate && ann.owner_epoch < this.certificate.epoch;
     // Record this request's server-observed egress under the signed
     // peer key before judging the bound host (see constructor note).
@@ -449,11 +493,16 @@ export class DiscoveryRoom {
     if (!allowPrivate && isPrivateOrLoopback(ann.host)) {
       // Placeholder/local announcement: teach the client its observed
       // public address, store nothing, and let it re-announce bound.
-      if (!isPrivateOrLoopback(observed)) stored = false;
-      else return json({ok: false, error: "private announcement refused"}, 400);
+      if (!isPrivateOrLoopback(observed)) {
+        stored = false; storedReason = "placeholder_private_host";
+      } else {
+        await this.recordSyncDiag("private_observed_refused", ann, observed, now);
+        return json({ok: false, error: "private announcement refused"}, 400);
+      }
     } else if (!allowPrivate && !sameSourceNetwork(ann.host, observed) &&
                !this.recentlyObserved(ann.peer, ann.host, now)) {
-      stored = false; // teach observed below; never store third-party host
+      stored = false; storedReason = "host_mismatch";
+      // teach observed below; never store third-party host
     } else if (!stale) {
       await this.prune(now);
       if (!this.peers.has(ann.peer) && this.peers.size >= MAX_PEERS)
@@ -470,8 +519,9 @@ export class DiscoveryRoom {
       // Persist before answering stored:true, so eviction right after
       // this response cannot resurrect the honest-zero pool stats.
       if (this.storage) await this.storage.put(`peer:${ann.peer}`, record);
-      stored = true;
+      stored = true; storedReason = "stored";
     }
+    await this.recordSyncDiag(storedReason, ann, observed, now);
     await this.prune(now);
     await this.scheduleAlarm();
     let live = [...this.peers.values()].filter(a => a.peer !== ann.peer &&
@@ -480,7 +530,8 @@ export class DiscoveryRoom {
       const start = Math.floor(now / RETURN_ROTATION_SECONDS) % live.length;
       live = [...live.slice(start), ...live.slice(0, start)].slice(0, MAX_RETURNED);
     }
-    return json({ok: true, stored, observed: [observed, ann.port],
+    return json({ok: true, stored, stored_reason: storedReason,
+      observed: [observed, ann.port],
       owner_cert: this.certificate, announcements: live,
       mode: DISCOVERY_MODE,
       announcement_ttl_seconds: ANNOUNCEMENT_TTL_SECONDS,
