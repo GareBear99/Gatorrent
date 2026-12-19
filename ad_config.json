@@ -32,6 +32,36 @@
       "id": "house-eggs",
       "text": "Egging is live in-platform. Crypto comes after earned amounts validate.",
       "click_url": "https://garebear99.github.io/Gatorrent/"
+    },
+    {
+      "id": "winter-sale",
+      "text": "itch Winter Sale: 18 packs, all for $6.50 \u2014 ends Jan 5.",
+      "click_url": "https://garebearproductionz.itch.io/"
+    },
+    {
+      "id": "geometric-relic-ciphers",
+      "text": "Geometric Relic Ciphers \u2014 $1 on itch.io.",
+      "click_url": "https://garebearproductionz.itch.io/geometric-relic-ciphers"
+    },
+    {
+      "id": "void-relic-gate",
+      "text": "Void Relic Gate \u2014 $2.50 on itch.io.",
+      "click_url": "https://garebearproductionz.itch.io/void-relic-gate"
+    },
+    {
+      "id": "stone-throne",
+      "text": "Stone Throne \u2014 free on itch.io.",
+      "click_url": "https://garebearproductionz.itch.io/stone-throne"
+    },
+    {
+      "id": "hub-plugins",
+      "text": "FreeEQ8 and more plugins at TizWildin Entertainment HUB.",
+      "click_url": "https://garebear99.github.io/TizWildinEntertainmentHUB/"
+    },
+    {
+      "id": "admension",
+      "text": "ADMENSION \u2014 the link shortener that pays you automatically.",
+      "click_url": "https://garebear99.github.io/ADMENSION/"
     }
   ]
 }
