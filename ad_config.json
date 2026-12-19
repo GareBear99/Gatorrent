@@ -12,7 +12,7 @@
     "mode": "synchronized"
   },
   "provider": {
-    "enabled": true,
+    "enabled": false,
     "load_timeout_seconds": 5
   },
   "provider_creatives": [
