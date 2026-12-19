@@ -136,3 +136,36 @@ test("edge health needs no Durable Object, wrong method refused", async () => {
     {method: "POST", body: "{}"}), {})).status, 404);
   assert.equal((await worker.fetch(new Request("https://x/nope"), {})).status, 404);
 });
+
+test("pool stats: active from announce, verified rate from signed receipts", async () => {
+  const f = await fixture();
+  await f.sync();
+  let stats = await (await f.room.fetch(new Request("https://x/v1/pool-stats.json"))).json();
+  assert.equal(stats.active_clients, 1);
+  assert.equal(stats.aggregate_cap_mbps, 5);
+  assert.equal(stats.verified_mbps_current, 0);
+  const sender = await identity();
+  const body = {job_id: "ab".repeat(16), chunk_index: 0, sender: sender.pub,
+    receiver: f.peer.pub, bytes: 65536, nonce: "cd".repeat(16), at: Date.now() / 1000};
+  const signed = await f.peer.sign(body);
+  const post = () => f.room.fetch(new Request("https://x/v1/receipts", {method: "POST",
+    headers: {"cf-connecting-ip": "8.8.8.8"},
+    body: JSON.stringify({receipts: [{receipt_body: signed.exact, receipt_signature: signed.sig}]})}));
+  assert.equal((await (await post()).json()).stored_count, 1);
+  assert.equal((await (await post()).json()).stored_count, 0); // replay deduped
+  stats = await (await f.room.fetch(new Request("https://x/v1/pool-stats.json"))).json();
+  assert.equal(stats.receipts, 1);
+  assert.ok(stats.verified_mbps_current > 0);
+  assert.equal(stats.siphon_mbps_current, +(stats.verified_mbps_current * 0.02).toFixed(6));
+});
+test("forged receipt refused, honest zero stats", async () => {
+  const f = await fixture();
+  const stats = await (await f.room.fetch(new Request("https://x/v1/pool-stats.json"))).json();
+  assert.equal(stats.active_clients, 0); assert.equal(stats.verified_mbps_current, 0);
+  const body = {job_id: "ab".repeat(16), chunk_index: 0, sender: "11".repeat(32),
+    receiver: f.peer.pub, bytes: 65536, nonce: "cd".repeat(16), at: Date.now() / 1000};
+  const r = await f.room.fetch(new Request("https://x/v1/receipts", {method: "POST",
+    headers: {"cf-connecting-ip": "8.8.8.8"},
+    body: JSON.stringify({receipt_body: canonical(body), receipt_signature: "00".repeat(64)})}));
+  assert.equal((await r.json()).stored_count, 0);
+});

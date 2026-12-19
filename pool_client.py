@@ -473,7 +473,8 @@ class PoolClient:
                                     peers=peers,
                                     pool_id=self.peer.pool_id,
                                     transfer_bucket=self.peer.bucket,
-                                    self_address=self.address)
+                                    self_address=self.address,
+                                    discovery_urls=tuple(self.discovery_urls))
                     data = pool.fetch(manifest,
                                       receiver=self.peer.identity)
                     # Only bytes served by someone else earn

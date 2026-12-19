@@ -1650,6 +1650,36 @@ def _rpc(address, req: dict, timeout: float = 5.0) -> dict:
 
 # ------------------------------------------------------ user peer pool
 
+def publish_receipts_https(urls, receipts, timeout: float = 10.0) -> int:
+    """Batch-publish receiver-signed segment receipts to the discovery
+    Worker's public pool-stats aggregator. One request per batch of
+    up to 100 receipts, never per segment and never on a timer
+    heartbeat: the caller flushes at 50 receipts or 30 s of real
+    transfer work. Best effort; returns stored count."""
+    items = []
+    for receipt in receipts or ():
+        body = {k: receipt[k] for k in
+                ("job_id", "chunk_index", "sender", "receiver",
+                 "bytes", "nonce", "at")}
+        items.append({"receipt_body": canonical(body).decode(),
+                      "receipt_signature": receipt.get("signature", "")})
+    stored = 0
+    for base in urls or ():
+        for i in range(0, len(items), 100):
+            payload = json.dumps({"receipts": items[i:i + 100]}).encode()
+            req = urllib.request.Request(
+                str(base).rstrip("/") + "/v1/receipts", data=payload,
+                headers={"Content-Type": "application/json"}, method="POST")
+            try:
+                opener = urllib.request.build_opener(_DiscoveryNoRedirect)
+                with opener.open(req, timeout=timeout) as resp:
+                    data = json.loads(resp.read(65536) or b"{}")
+                stored += int(data.get("stored_count") or 0)
+            except Exception:
+                pass
+    return stored
+
+
 @dataclass
 class PeerPool:
     """A user's view of the peer pool: discover other
@@ -1678,6 +1708,27 @@ class PeerPool:
     self_address: tuple | None = None
     _stats_snapshot: tuple | None = field(default=None, repr=False)
     _peer_ids: dict = field(default_factory=dict, repr=False)
+    discovery_urls: tuple = ()
+    _receipt_queue: list = field(default_factory=list, repr=False)
+    _receipt_queue_since: float = field(default=0.0, repr=False)
+    _receipt_lock: object = field(default_factory=threading.Lock, repr=False)
+
+    def _queue_receipt_publish(self, receipt):
+        if not self.discovery_urls:
+            return
+        with self._receipt_lock:
+            if not self._receipt_queue:
+                self._receipt_queue_since = time.time()
+            self._receipt_queue.append(receipt)
+            flush = (len(self._receipt_queue) >= 50 or
+                     time.time() - self._receipt_queue_since >= 30)
+            batch = self._receipt_queue if flush else []
+            if flush:
+                self._receipt_queue = []
+        if batch:
+            threading.Thread(target=publish_receipts_https,
+                             args=(tuple(self.discovery_urls), batch),
+                             daemon=True).start()
 
     def _peer_id(self, addr) -> str:
         if addr not in self._peer_ids:
@@ -1884,6 +1935,7 @@ class PeerPool:
                     if self.ledger.accept(receipt, manifest):
                         with lock:
                             self.last_fetch_receipted_bytes += len(data)
+                        self._queue_receipt_publish(receipt)
                     self._mark(addr, True)
                     return data
                 if retry_after is None or time.monotonic() >= deadline:

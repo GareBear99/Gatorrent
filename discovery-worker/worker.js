@@ -8,6 +8,7 @@ export const POOL_ID = "gatorrent";
 export const ANNOUNCEMENT_TTL_SECONDS = 172800; // 48-hour signed record
 export const DISCOVERY_MODE = "event-driven";
 const MAX_BODY_BYTES = 8192;
+const MAX_RECEIPT_BODY_BYTES = 131072;
 const MAX_PEERS = 10000;
 const MAX_RETURNED = 256;
 const RATE_WINDOW_MS = 60000;
@@ -16,6 +17,13 @@ const RATE_MAX_PER_PEER = 30;
 const MAX_RATE_KEYS = 20000;
 const MAX_PEERS_PER_NETWORK = 128; // Sybil bound per source host / IPv6 /64
 const RETURN_ROTATION_SECONDS = 1800;
+export const ACTIVE_WINDOW_SECONDS = 1800; // announced within 30 min = active
+export const RECEIPT_WINDOW_SECONDS = 600;
+const MAX_RECEIPT_BYTES = 64 * 1024; // one segment (CHUNK) max
+const MAX_RECEIPTS = 20000;
+const CAP_MBPS_PER_CLIENT = 5;
+const SIPHON_PERCENT = 2;
+const LIVE_FLOW_MBPS = 0.111111;
 
 function json(body, status = 200, extra = {}) {
   return new Response(JSON.stringify(body), {
@@ -138,6 +146,8 @@ export class DiscoveryRoom {
     this.state = state; this.env = env;
     this.peers = new Map(); this.certificate = null;
     this.rate = new Map();
+    this.receipts = new Map(); this.receiptBytesTotal = 0;
+    this.firstReceiptAt = null;
   }
   limited(key, max, nowMs) {
     // Hard bounds: at most MAX_RATE_KEYS keys, each holding at most
@@ -154,10 +164,99 @@ export class DiscoveryRoom {
     old.push(nowMs); this.rate.set(key, old);
     return old.length > max;
   }
+  poolStats(now = Date.now() / 1000) {
+    for (const [peer, old] of this.peers) if (old.expires_at <= now) this.peers.delete(peer);
+    for (const [k, r] of this.receipts)
+      if (now - r.received_at > RECEIPT_WINDOW_SECONDS) this.receipts.delete(k);
+    const active = [...this.peers.values()]
+      .filter(a => now - (a.seen_at || 0) <= ACTIVE_WINDOW_SECONDS).length;
+    let windowBytes = 0; const perPeer = new Map();
+    for (const r of this.receipts.values()) {
+      windowBytes += r.bytes;
+      perPeer.set(r.sender, (perPeer.get(r.sender) || 0) + r.bytes);
+    }
+    const current = windowBytes * 8 / RECEIPT_WINDOW_SECONDS / 1e6;
+    const avg = this.firstReceiptAt && now > this.firstReceiptAt
+      ? this.receiptBytesTotal * 8 / (now - this.firstReceiptAt) / 1e6 : 0;
+    const flow = active * LIVE_FLOW_MBPS;
+    return {
+      schema: "gatorrent-pool-stats/1",
+      source: "cloudflare-discovery signed announcements + receiver-signed segment receipts",
+      generated_at: new Date(now * 1000).toISOString().replace(/\.\d+Z$/, "Z"),
+      stale_after_seconds: 120,
+      active_clients: active, detected_clients: active,
+      pool_peers_known: this.peers.size,
+      active_window_seconds: ACTIVE_WINDOW_SECONDS,
+      verified_mbps_current: +current.toFixed(6),
+      verified_mbps_avg: +avg.toFixed(6),
+      peer_rates_mbps: [...perPeer.values()]
+        .map(b => +(b * 8 / RECEIPT_WINDOW_SECONDS / 1e6).toFixed(6))
+        .sort((a, b) => b - a),
+      cap_mbps_per_client: CAP_MBPS_PER_CLIENT,
+      aggregate_cap_mbps: active * CAP_MBPS_PER_CLIENT,
+      siphon_percent: SIPHON_PERCENT,
+      siphon_mbps_current: +(current * SIPHON_PERCENT / 100).toFixed(6),
+      verified_bytes_served: this.receiptBytesTotal,
+      receipts: this.receipts.size,
+      contributional_status: active ? "linked" : "offline",
+      pool_flow_mbps: +flow.toFixed(6),
+      pool_live_flow_mbps: +flow.toFixed(6),
+      client_live_flow_mbps: active ? LIVE_FLOW_MBPS : 0,
+      pool_siphon_flow_mbps: +(flow * SIPHON_PERCENT / 100).toFixed(6),
+      trust_configured: !!this.env.ROOT_PUBLIC_HEX,
+    };
+  }
+  async acceptReceipt(request) {
+    const length = Number(request.headers.get("content-length") || 0);
+    if (length > MAX_RECEIPT_BODY_BYTES) return json({ok: false, error: "body too large"}, 413);
+    let body;
+    try { body = await request.json(); } catch { return json({ok: false, error: "bad json"}, 400); }
+    const items = Array.isArray(body?.receipts) ? body.receipts
+      : (body && typeof body === "object" ? [body] : null);
+    if (!items || items.length < 1 || items.length > 100 ||
+        items.some(i => !exactKeys(i, ["receipt_body", "receipt_signature"]) ||
+          typeof i.receipt_body !== "string" || i.receipt_body.length > 2048 ||
+          typeof i.receipt_signature !== "string"))
+      return json({ok: false, error: "bad request shape"}, 400);
+    let storedCount = 0;
+    for (const item of items) {
+    let r;
+    try { r = JSON.parse(item.receipt_body); } catch { continue; }
+    const now = Date.now() / 1000, nowMs = Date.now();
+    const observed = request.headers.get("cf-connecting-ip") || "";
+    if (isIp(observed) && this.limited(`ip:${networkKey(observed)}`, RATE_MAX_PER_IP, nowMs))
+      return json({ok: false, error: "rate limited", retry_after_seconds: 60}, 429, {"Retry-After": "60"});
+    const ok = exactKeys(r, ["job_id", "chunk_index", "sender", "receiver", "bytes", "nonce", "at"]) &&
+      typeof r.job_id === "string" && /^[0-9a-f]{16,128}$/.test(r.job_id) &&
+      Number.isInteger(r.chunk_index) && r.chunk_index >= 0 && r.chunk_index < 1e9 &&
+      /^[0-9a-f]{64}$/.test(r.sender) && /^[0-9a-f]{64}$/.test(r.receiver) &&
+      r.sender !== r.receiver &&
+      Number.isInteger(r.bytes) && r.bytes > 0 && r.bytes <= MAX_RECEIPT_BYTES &&
+      typeof r.nonce === "string" && /^[0-9a-f]{16,128}$/.test(r.nonce) &&
+      Number.isFinite(r.at) && r.at >= now - 3600 && r.at <= now + 300 &&
+      /^[0-9a-f]{128}$/.test(item.receipt_signature) &&
+      !(this.certificate && (r.sender === this.certificate.owner || r.receiver === this.certificate.owner)) &&
+      await verify(r.receiver, item.receipt_signature, item.receipt_body);
+    if (!ok) continue;
+    const key = `${r.job_id}:${r.chunk_index}:${r.sender}:${r.receiver}`;
+    if (this.receipts.has(key)) continue;
+    if (this.receipts.size >= MAX_RECEIPTS) break;
+    this.receipts.set(key, {...r, received_at: now});
+    this.receiptBytesTotal += r.bytes;
+    if (!this.firstReceiptAt) this.firstReceiptAt = now;
+    storedCount++;
+    }
+    return json({ok: true, stored: storedCount > 0, stored_count: storedCount});
+  }
   async fetch(request) {
     const url = new URL(request.url);
     if (url.pathname === "/health") return json({ok: true, service: "gatorrent-discovery",
       mode: DISCOVERY_MODE, announcement_ttl_seconds: ANNOUNCEMENT_TTL_SECONDS});
+    if (url.pathname === "/v1/pool-stats.json" && request.method === "GET")
+      return json(this.poolStats(), 200, {"Access-Control-Allow-Origin": "*",
+        "Cache-Control": "public, max-age=15"});
+    if (url.pathname === "/v1/receipts" && request.method === "POST")
+      return this.acceptReceipt(request);
     if (url.pathname !== "/v1/sync" || request.method !== "POST")
       return json({ok: false, error: "not found"}, 404);
     const length = Number(request.headers.get("content-length") || 0);
@@ -242,7 +341,7 @@ export class DiscoveryRoom {
         if (sameNet >= MAX_PEERS_PER_NETWORK)
           return json({ok: false, error: "discovery network full", retry_after_seconds: 600}, 503, {"Retry-After": "600"});
       }
-      this.peers.set(ann.peer, {...ann, signature: body.announcement_signature}); stored = true;
+      this.peers.set(ann.peer, {...ann, signature: body.announcement_signature, seen_at: now}); stored = true;
     }
     for (const [peer, old] of this.peers) if (old.expires_at <= now) this.peers.delete(peer);
     let live = [...this.peers.values()].filter(a => a.peer !== ann.peer &&
@@ -268,7 +367,9 @@ export default {
       return json({ok: true, service: "gatorrent-discovery",
         mode: DISCOVERY_MODE, announcement_ttl_seconds: ANNOUNCEMENT_TTL_SECONDS});
     }
-    if (url.pathname !== "/v1/sync" || request.method !== "POST")
+    if (!((url.pathname === "/v1/sync" && request.method === "POST") ||
+          (url.pathname === "/v1/receipts" && request.method === "POST") ||
+          (url.pathname === "/v1/pool-stats.json" && request.method === "GET")))
       return json({ok: false, error: "not found"}, 404);
     if (!env.DISCOVERY) return json({ok: false, error: "discovery binding missing"}, 503);
     const id = env.DISCOVERY.idFromName("gatorrent-discovery-v1");

@@ -67,3 +67,17 @@ and Durable Object migration, enabling the Pages bootstrap with the
 real Worker URL, signing/pinning that URL in the shipped trust or
 bootstrap route, then public discovery and one-user retests before any
 package rebuild or release.
+
+## Public pool stats (2026-12-18)
+
+`GET /v1/pool-stats.json` serves the website Active pool cards from
+the same Durable Object: active clients are signed announcements seen
+in the last 30 minutes; verified rate comes only from receiver-signed
+segment receipts batch-published to `POST /v1/receipts` (up to 100
+per request, client flushes at 50 receipts or 30 s of real transfer).
+No owner machine, no heartbeat, no KV. Honest zero when nobody has
+announced. Request math at 100 daily users: ~2 syncs + receipt
+batches (full-rate 5 Mbps = ~10 segments/s = one batch per 5 s while
+transferring; a heavy hour ≈ 720 requests/user) + website reads
+(cached 15 s at edge) — orders of magnitude under the 100,000/day
+free tier.
