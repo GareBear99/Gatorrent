@@ -99,6 +99,7 @@ class GreenEggsGovernance:
         }
 
         self.config.setdefault("staking_history", []).append(green_egg_event)
+        del self.config["staking_history"][:-500]  # bounded history
 
         # Keep only last 100 records
         if len(self.config["staking_history"]) > 100:
@@ -171,6 +172,7 @@ class GreenEggsGovernance:
         }
 
         self.config.setdefault("staking_history", []).append(validation_event)
+        del self.config["staking_history"][:-500]  # bounded history
 
         # Keep only last 100 records
         if len(self.config["staking_history"]) > 100:
@@ -187,18 +189,20 @@ class GreenEggsGovernance:
             "staked_amount": staked_amount
         }
 
-    def stake_green_eggs(self, amount: float) -> Dict:
+    def stake_green_eggs(self, amount: float, funded_externally: bool = False) -> Dict:
         """Stake Green Eggs for governance and rewards"""
         available = self.config.get("green_eggs_balance", 0.0)
 
         if amount <= 0:
             return {"success": False, "error": "Amount must be greater than 0"}
 
-        if amount > available:
+        if not funded_externally and amount > available:
             return {"success": False, "error": "Insufficient Green Eggs balance"}
 
-        # Update balances
-        self.config["green_eggs_balance"] = available - amount
+        # funded_externally: the economics DB already debited the
+        # authoritative balance; debiting here too would double-count.
+        if not funded_externally:
+            self.config["green_eggs_balance"] = available - amount
         self.config["staked_green_eggs"] = self.config.get("staked_green_eggs", 0.0) + amount
 
         # Record staking event
@@ -210,6 +214,7 @@ class GreenEggsGovernance:
         }
 
         self.config.setdefault("staking_history", []).append(stake_event)
+        del self.config["staking_history"][:-500]  # bounded history
         self.save_config()
 
         return {
@@ -242,6 +247,7 @@ class GreenEggsGovernance:
         }
 
         self.config.setdefault("staking_history", []).append(unstake_event)
+        del self.config["staking_history"][:-500]  # bounded history
         self.save_config()
 
         return {
@@ -251,15 +257,17 @@ class GreenEggsGovernance:
             "available_balance": self.config["green_eggs_balance"]
         }
 
-    def claim_staking_rewards(self) -> Dict:
+    def claim_staking_rewards(self, funded_externally: bool = False) -> Dict:
         """Claim pending staking rewards"""
         pending = self.config.get("pending_rewards", 0.0)
 
         if pending <= 0:
             return {"success": False, "error": "No pending rewards to claim"}
 
-        # Add rewards to Green Eggs balance
-        self.config["green_eggs_balance"] = self.config.get("green_eggs_balance", 0.0) + pending
+        # Add rewards to Green Eggs balance (unless the economics DB
+        # is crediting the authoritative balance itself).
+        if not funded_externally:
+            self.config["green_eggs_balance"] = self.config.get("green_eggs_balance", 0.0) + pending
         self.config["pending_rewards"] = 0.0
 
         # Record claim event
@@ -271,10 +279,12 @@ class GreenEggsGovernance:
         }
 
         self.config.setdefault("staking_history", []).append(claim_event)
+        del self.config["staking_history"][:-500]  # bounded history
         self.save_config()
 
         return {
             "success": True,
+            "amount": pending,
             "claimed_amount": pending,
             "new_balance": self.config["green_eggs_balance"]
         }
@@ -291,7 +301,7 @@ class NodeConnectSystem:
         self.config = self.load_config()
 
         # Node connection parameters
-        self.base_luck_bonus = 0.10  # 10% base luck bonus for connecting
+        self.base_luck_bonus = 0.0  # no bonus until a verified node handshake exists
         self.egg_power_share = 0.01  # 1% of linked eggs goes to node maintainer
         self.connection_timeout = 300  # 5 minutes connection timeout
 
@@ -334,76 +344,20 @@ class NodeConnectSystem:
             print(f"❌ Error saving node config: {e}")
 
     def connect_to_node(self, node_address: str, node_port: int = 8080) -> Dict:
-        """Connect to a node and gain luck bonus"""
-        if not self._validate_node_address(node_address):
-            return {"success": False, "error": "Invalid node address format"}
+        """Node connection is not available in this build.
 
-        node_id = f"{node_address}:{node_port}"
-
-        # Simulate connection attempt
-        connection_success = self._attempt_node_connection(node_address, node_port)
-
-        if connection_success:
-            # Record successful connection
-            connection_info = {
-                "node_id": node_id,
-                "connected_at": time.time(),
-                "luck_bonus": self.base_luck_bonus,
-                "status": "connected",
-                "last_heartbeat": time.time()
-            }
-
-            self.config.setdefault("connected_nodes", {})[node_id] = connection_info
-            self.active_connections[node_id] = connection_info
-
-            # Record in connection history
-            history_entry = {
-                "timestamp": time.time(),
-                "action": "connect",
-                "node_id": node_id,
-                "luck_bonus": self.base_luck_bonus,
-                "success": True
-            }
-
-            self.config.setdefault("connection_history", []).append(history_entry)
-
-            # Keep only last 50 connections
-            if len(self.config["connection_history"]) > 50:
-                self.config["connection_history"] = self.config["connection_history"][-50:]
-
-            self.save_config()
-            self.publish_status_snapshot()
-
-            # Phase 7: this is a simulated connection (MD5-hash lottery
-            # in _attempt_node_connection) — no real node is contacted.
-            # Labelled as such; the local record/status is unchanged.
-            print(f"🔗 Connected to node {node_id} (simulated — no real node contacted) - {self.base_luck_bonus*100:.0f}% luck bonus activated")
-
-            return {
-                "success": True,
-                "node_id": node_id,
-                "luck_bonus": self.base_luck_bonus,
-                "message": f"Connected (simulated — no real node contacted) with {self.base_luck_bonus*100:.0f}% luck bonus"
-            }
-        else:
-            # Connection failed
-            history_entry = {
-                "timestamp": time.time(),
-                "action": "connect",
-                "node_id": node_id,
-                "success": False,
-                "error": "Connection timeout or node unavailable"
-            }
-
-            self.config.setdefault("connection_history", []).append(history_entry)
-            self.save_config()
-
-            return {
-                "success": False,
-                "error": "Failed to connect to node - timeout or unavailable",
-                "node_id": node_id
-            }
-
+        The previous implementation simulated success with a hash
+        lottery, persisted a connected record, and activated a luck
+        bonus without contacting any node. That granted a fictional
+        benefit, so it is disabled until real node discovery and a
+        verified handshake exist. Nothing is persisted and no bonus
+        is granted.
+        """
+        return {
+            "success": False,
+            "error": "Node connection is not available in this build; no node was contacted and no bonus was granted.",
+            "luck_bonus": 0.0,
+        }
     def disconnect_from_node(self, node_id: str) -> Dict:
         """Disconnect from a specific node"""
         if node_id not in self.config.get("connected_nodes", {}):
@@ -427,6 +381,7 @@ class NodeConnectSystem:
         }
 
         self.config["connection_history"].append(history_entry)
+        del self.config["connection_history"][:-500]  # bounded history
         self.save_config()
         self.publish_status_snapshot()
 
@@ -472,14 +427,6 @@ class NodeConnectSystem:
 
         self.save_config()
         return result
-
-    def _attempt_node_connection(self, address: str, port: int) -> bool:
-        """Simulate node connection attempt"""
-        # In real implementation, this would make actual network connection
-        # For demo, simulate with random success based on address hash
-        connection_hash = hashlib.md5(f"{address}:{port}".encode()).hexdigest()
-        success_chance = 0.8  # 80% success rate for demo
-        return int(connection_hash[:2], 16) / 255.0 < success_chance
 
     def _validate_node_address(self, address: str) -> bool:
         """Validate node address format"""

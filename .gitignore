@@ -1,25 +1,40 @@
-# Python
+# Never commit secrets, keys, wallet/recovery state, or generated data.
+.env
+*.env
+*seed*.json
+*seed*.txt
+pool_trust.json
+client_recovery_phrases.json
+pobw_client_keys.json
+real_wallet_data.json
+test_wallet_data.json
+*credentials*
+*recovery*
 __pycache__/
-*.py[cod]
-*$py.class
-*.so
-
-# Local runtime data — never commit these (keys, wallets, balances, test data)
-*.json
-*.db
-*.sqlite3
-*.log
-
-# Virtual environments
+*.pyc
 venv/
 .venv/
-env/
-
-# macOS / Windows
-.DS_Store
-Thumbs.db
-
-# Local state
+node_modules/
+tokens/node_modules/
+archive/
+*.log
+logs/
 torrent_states/
-downloads/
-media_list.txt
+egg_tracking_data/
+enhanced_egging_data/
+pobw_consensus_storage/
+vps_siphoning_data/
+website_linking_data/
+*.orig-broken
+.DS_Store
+
+# PyInstaller output (Gatorrent.spec / scripts/build_macos_app.sh)
+build/
+dist/
+
+# Wallet config + disk images (added 2026-12-18 fresh-commit prep; not covered above)
+wallet_config.json
+*wallet*.json
+*.dmg
+*.pem
+*.key

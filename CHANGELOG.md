@@ -1,5 +1,24 @@
 # Gatorrent Changelog
 
+## Unreleased — 1.0.0 Alpha (not released; awaiting Gary)
+
+- Pooled server with verified-receipt siphon: fixed 2% of verified
+  bandwidth under a 5 Mbps per-client cap (the cap, not the take),
+  egging credit in-platform (Pi model; crypto deployment deferred,
+  supplies DINO 2,100,000 / CROC 21,000,000 / GAT 10,500,000).
+- Owner/root trust with root-signed monotonic epoch and forced reset;
+  public rendezvous seed and release still await Gary's host decision
+  and explicit approvals. Nothing is released.
+- Ad portal: one ad window, house fallback always, desktop remote
+  ad-config refresh with last-good cache; AdSense on the public page
+  only, pending Gary's account steps and Google review.
+- Browser home/dashboard direct pool detection, tutorial, updater
+  (never auto-installs), notifications, downloads scrolling fixes.
+- Completeness pass 2026-12-12: removed fictional balances, invented
+  download sizes, mock nodes/simulated node bonuses, and invented
+  token prices/market caps; added setup.py, run.bat, .gitignore;
+  requirements now include PyQtWebEngine.
+
 ## Latest Updates - Playlist Enhancement & Media Player Improvements
 
 ### ✨ Major Features Added
@@ -136,4 +155,4 @@
 
 ---
 
-*Last Updated: October 8, 2025*
+*Historical entries below; last updated 2026-12-12.*

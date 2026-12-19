@@ -418,7 +418,19 @@ class GatorrentSplash(QtWidgets.QDialog):
             self.install_thread = threading.Thread(target=self.install_packages, daemon=True)
             self.install_thread.start()
         elif optional_packages:
-            self.prompt_optional_installation(optional_packages)
+            # Optional packages never block startup (a modal prompt here
+            # froze fresh installs until answered). Log what is missing
+            # and launch; they can be installed later from settings.
+            names = [pkg.name if SMART_INSTALLER_AVAILABLE and
+                     isinstance(pkg, PackageInfo) else pkg['name']
+                     for pkg in optional_packages]
+            print(f"[STARTUP] Optional dependencies not installed: "
+                  f"{', '.join(names)} - continuing without them; "
+                  f"install later from application settings.")
+            self.update_status("Optional dependencies skipped",
+                               f"{', '.join(names)} can be installed "
+                               f"later from settings", 95)
+            QtCore.QTimer.singleShot(500, self.dependencies_complete)
         else:
             self.dependencies_complete()
     
@@ -489,7 +501,12 @@ class GatorrentSplash(QtWidgets.QDialog):
     def install_packages(self):
         """Install packages from packages_to_install list using smart dependency installer"""
         packages = getattr(self, 'packages_to_install', self.missing_packages)
-        
+        # No automatic pip installs at startup (unpinned, unconsented,
+        # environment-modifying). Report missing and continue; the
+        # packaged app bundles its dependencies.
+        print(f"Missing packages not auto-installed: {packages}")
+        QtCore.QMetaObject.invokeMethod(self, "dependencies_complete", QtCore.Qt.QueuedConnection)
+        return
         if SMART_INSTALLER_AVAILABLE and self.smart_installer and isinstance(packages[0], PackageInfo):
             # Use SmartDependencyInstaller
             for i, package in enumerate(packages):
@@ -811,9 +828,19 @@ def check_already_running():
             if proc.info['name'] and 'python' in proc.info['name'].lower():
                 cmdline = proc.info.get('cmdline', [])
                 if cmdline:
-                    # Check if running Main.py or gatorrent
-                    for arg in cmdline:
-                        if 'Main.py' in str(arg) or 'gatorrent' in str(arg).lower():
+                    # Only a real Gatorrent instance counts: the script
+                    # argument must be exactly this app's Main.py (bare
+                    # name, or the Main.py beside this splash file).
+                    # Any other python process that merely has
+                    # "gatorrent" somewhere in its path (tests, tools,
+                    # a folder name) must not trigger this dialog.
+                    app_dir = os.path.dirname(os.path.abspath(__file__))
+                    for arg in cmdline[1:]:
+                        arg = str(arg)
+                        if arg == 'Main.py':
+                            return True, proc.pid
+                        if os.path.basename(arg) == 'Main.py' and \
+                                os.path.dirname(os.path.abspath(arg)) == app_dir:
                             return True, proc.pid
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
             continue
@@ -867,13 +894,11 @@ def run_splash():
         app.setOrganizationName("Gatorrent")
         
         # Set application icon (for dock/taskbar)
-        icon_path = os.path.join(os.path.dirname(__file__), "Art", "gatorrent_icon.ico")
-        png_path = os.path.join(os.path.dirname(__file__), "Art", "GaTorrent.png")
-        
-        if os.path.exists(icon_path):
-            app.setWindowIcon(QtGui.QIcon(icon_path))
-        elif os.path.exists(png_path):
-            app.setWindowIcon(QtGui.QIcon(png_path))
+        try:
+            from app_icon import apply_app_icon
+            apply_app_icon(app=app)
+        except Exception:
+            pass
         
         # macOS-specific: Set dock icon and app name
         if platform.system() == 'Darwin':

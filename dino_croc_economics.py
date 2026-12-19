@@ -27,6 +27,17 @@ from node_connect_system import GreenEggsGovernance
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+# Bounds (2026-12-12 waste audit). High-frequency sample tables are
+# downsampled/capped; token_transactions and torrent_activity are the
+# ledger / duplicate-reward guard and are never age-pruned (deleting
+# them would rewrite balances history or allow re-earning a download).
+RETENTION_RAW_SECONDS = 7 * 86400      # full resolution, then 1/hour
+RETENTION_HARD_SECONDS = 90 * 86400    # sample tables only
+RETENTION_MAX_SAMPLE_ROWS = 50000      # per sample table
+RETENTION_PRUNE_INTERVAL = 3600.0      # prune at most hourly
+REDEMPTION_KEY_RETENTION = 180 * 86400  # past expiry
+MAX_ACTIVE_CLIENTS = 10000
+
 
 class TokenType(Enum):
     """Token types"""
@@ -108,6 +119,7 @@ class DinoEconomicsDatabase:
         # Single state home (was CWD-relative).
         self.db_path = (db_path if os.path.isabs(db_path)
                         else str(STATE_HOME / db_path))
+        self._last_prune = 0.0
         self.init_database()
     
     def init_database(self):
@@ -225,9 +237,275 @@ class DinoEconomicsDatabase:
             )
         """)
         
+        try:
+            cursor.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS torrent_activity_once "
+                "ON torrent_activity(client_id, torrent_hash, activity_type) "
+                "WHERE activity_type = 'download'")
+        except Exception:
+            pass  # legacy duplicates: application check still guards
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS vps_siphon_contributions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                client_id TEXT,
+                timestamp INTEGER,
+                siphon_rate_kbps REAL,
+                bonus_eggs_earned REAL,
+                egging_power_multiplier REAL,
+                vps_bandwidth_contributed_kbps REAL
+            )
+        """)
+        try:  # legacy Mbps -> kbps migration, once at init
+            cursor.execute("ALTER TABLE vps_siphon_contributions ADD COLUMN siphon_rate_kbps REAL DEFAULT 0.0")
+            cursor.execute("ALTER TABLE vps_siphon_contributions ADD COLUMN vps_bandwidth_contributed_kbps REAL DEFAULT 0.0")
+            cursor.execute("""
+                UPDATE vps_siphon_contributions
+                SET siphon_rate_kbps = siphon_rate_mbps * 1000.0,
+                    vps_bandwidth_contributed_kbps = vps_bandwidth_contributed * 1000.0
+                WHERE siphon_rate_kbps = 0.0 OR siphon_rate_kbps IS NULL
+            """)
+        except sqlite3.OperationalError:
+            pass
+        for ddl in (
+            "CREATE INDEX IF NOT EXISTS idx_bw_client_ts "
+            "ON bandwidth_metrics(client_id, timestamp)",
+            "CREATE INDEX IF NOT EXISTS idx_txn_client_ts "
+            "ON token_transactions(client_id, timestamp DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_activity_client_ts "
+            "ON torrent_activity(client_id, timestamp DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_valid_client_ts "
+            "ON green_eggs_validations(client_id, timestamp)",
+            "CREATE INDEX IF NOT EXISTS idx_vps_metrics_ts "
+            "ON vps_server_metrics(timestamp)",
+            "CREATE INDEX IF NOT EXISTS idx_siphon_client_ts "
+            "ON vps_siphon_contributions(client_id, timestamp)",
+            "CREATE INDEX IF NOT EXISTS idx_redemption_expiry "
+            "ON redemption_keys(expires_at, is_redeemed)",
+        ):
+            cursor.execute(ddl)
         conn.commit()
         conn.close()
         logger.info("DINO economics database initialized successfully")
+
+    def prune_retention(self, conn=None, now=None, force=False):
+        """Downsample/cap sample tables; throttled to hourly.
+
+        bandwidth_metrics/vps_server_metrics: full resolution 7 days,
+        then one row/hour, hard delete at 90 days, 50k-row cap.
+        green_eggs_validations/vps_siphon_contributions: 50k cap.
+        Expired redemption keys deleted 180 days past expiry.
+        Ledger (token_transactions) and torrent_activity untouched.
+        Runs inside the caller's transaction when conn is given.
+        """
+        now = time.time() if now is None else now
+        if not force and now - self._last_prune < RETENTION_PRUNE_INTERVAL:
+            return {}
+        own = conn is None
+        if own:
+            conn = sqlite3.connect(self.db_path, timeout=30)
+        counts = {}
+        try:
+            raw_cutoff = int(now - RETENTION_RAW_SECONDS)
+            hard_cutoff = int(now - RETENTION_HARD_SECONDS)
+            for table, group in (("bandwidth_metrics",
+                                  "client_id, timestamp / 3600"),
+                                 ("vps_server_metrics", "timestamp / 3600")):
+                cur = conn.execute(
+                    f"DELETE FROM {table} WHERE timestamp < ? AND id NOT IN "
+                    f"(SELECT MIN(id) FROM {table} WHERE timestamp < ? "
+                    f"GROUP BY {group})", (raw_cutoff, raw_cutoff))
+                counts[table + "_downsampled"] = cur.rowcount
+                cur = conn.execute(
+                    f"DELETE FROM {table} WHERE timestamp < ?",
+                    (hard_cutoff,))
+                counts[table + "_expired"] = cur.rowcount
+            for table in ("bandwidth_metrics", "vps_server_metrics",
+                          "green_eggs_validations",
+                          "vps_siphon_contributions"):
+                (n,) = conn.execute(
+                    f"SELECT COUNT(*) FROM {table}").fetchone()
+                excess = n - RETENTION_MAX_SAMPLE_ROWS
+                if excess > 0:
+                    cur = conn.execute(
+                        f"DELETE FROM {table} WHERE id IN "
+                        f"(SELECT id FROM {table} "
+                        f"ORDER BY timestamp ASC, id ASC LIMIT ?)",
+                        (excess,))
+                    counts[table + "_capped"] = cur.rowcount
+            cur = conn.execute(
+                "DELETE FROM redemption_keys WHERE expires_at < ?",
+                (int(now - REDEMPTION_KEY_RETENTION),))
+            counts["redemption_keys_expired"] = cur.rowcount
+            if own:
+                conn.commit()
+            self._last_prune = now
+            return counts
+        finally:
+            if own:
+                conn.close()
+
+    @staticmethod
+    def _add_balance_conn(conn, client_id, dino, croc, green):
+        conn.execute(
+            "INSERT INTO token_balances (client_id, dino_balance, "
+            "croc_balance, green_egg_balance, total_earned, "
+            "last_updated, premium_multiplier) VALUES (?,?,?,?,?,?,1.0) "
+            "ON CONFLICT(client_id) DO UPDATE SET "
+            "dino_balance = dino_balance + excluded.dino_balance, "
+            "croc_balance = croc_balance + excluded.croc_balance, "
+            "green_egg_balance = green_egg_balance + excluded.green_egg_balance, "
+            "total_earned = total_earned + excluded.total_earned, "
+            "last_updated = excluded.last_updated",
+            (client_id, dino, croc, green, dino + croc + green,
+             int(time.time())))
+
+    @staticmethod
+    def _record_txn_conn(conn, client_id, token_type, amount,
+                         transaction_type, source_type, source_id,
+                         metadata=None):
+        conn.execute(
+            "INSERT INTO token_transactions "
+            "(transaction_id, client_id, token_type, amount, "
+            "transaction_type, source_type, source_id, timestamp, metadata) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (str(uuid.uuid4()), client_id, token_type, amount,
+             transaction_type, source_type, source_id,
+             int(time.time()), json.dumps(metadata or {})))
+
+    def apply_bandwidth_flush(self, client_id, metrics, total_dino,
+                              burnage_power, bandwidth_rate, txn_metadata,
+                              save_metrics=True):
+        """One connection, one transaction for a bandwidth flush.
+
+        Was: burnage insert + balance upsert + transaction insert +
+        metrics insert = 4 connections / 4 fsync commits per flush.
+        """
+        conn = sqlite3.connect(self.db_path, timeout=30)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "INSERT INTO vps_server_metrics "
+                "(timestamp, total_clients, total_upload_rate, "
+                "total_download_rate, server_load, bandwidth_cost, "
+                "revenue_generated) VALUES (?, 1, ?, 0, ?, ?, ?)",
+                (int(time.time()), bandwidth_rate, burnage_power,
+                 burnage_power * 0.1, burnage_power * 0.8))
+            self._add_balance_conn(conn, client_id, total_dino, 0.0, 0.0)
+            if total_dino > 0:
+                self._record_txn_conn(
+                    conn, client_id, 'DINO', total_dino, 'earn',
+                    'bandwidth', 'continuous_upload_download', txn_metadata)
+            if not save_metrics:
+                self.prune_retention(conn=conn)
+                conn.commit()
+                return
+            continuous_earnings = ((metrics.upload_rate
+                                    + metrics.download_rate)
+                                   * metrics.continuous_rate)
+            conn.execute(
+                "INSERT INTO bandwidth_metrics "
+                "(client_id, upload_rate, download_rate, total_uploaded, "
+                "total_downloaded, session_duration, timestamp, "
+                "continuous_earnings) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (metrics.client_id, metrics.upload_rate,
+                 metrics.download_rate, metrics.total_uploaded,
+                 metrics.total_downloaded, metrics.session_duration,
+                 int(metrics.last_update), continuous_earnings))
+            self.prune_retention(conn=conn)
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def apply_torrent_activity_flush(self, activity, dino_earned,
+                                     croc_earned, validation=None):
+        """One transaction: duplicate guard + validation + balance +
+        activity + transactions. Returns False if duplicate download
+        (nothing written). validation = (download_value_mb, triggered,
+        result_dict_or_None, dino_balance_at_validation) or None."""
+        conn = sqlite3.connect(self.db_path, timeout=30)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if activity.activity_type == 'download' and activity.torrent_hash:
+                row = conn.execute(
+                    "SELECT 1 FROM torrent_activity WHERE client_id=? "
+                    "AND torrent_hash=? AND activity_type='download' "
+                    "LIMIT 1",
+                    (activity.client_id, activity.torrent_hash)).fetchone()
+                if row is not None:
+                    conn.rollback()
+                    return False
+            if validation is not None:
+                value_mb, triggered, result, dino_bal = validation
+                result = result or {}
+                conn.execute(
+                    "INSERT INTO green_eggs_validations "
+                    "(client_id, timestamp, download_value_mb, "
+                    "validation_triggered, validation_successful, "
+                    "base_reward, validator_reward, staking_bonus, "
+                    "total_reward, staked_eggs_at_validation, "
+                    "dino_balance_at_validation) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (activity.client_id, int(time.time()), value_mb,
+                     triggered, result.get('success', False),
+                     result.get('base_reward', 0.0),
+                     result.get('validator_reward', 0.0),
+                     result.get('staking_bonus', 0.0),
+                     result.get('total_reward', 0.0),
+                     result.get('staked_amount', 0.0), dino_bal))
+            self._add_balance_conn(conn, activity.client_id,
+                                   dino_earned, croc_earned, 0.0)
+            conn.execute(
+                "INSERT INTO torrent_activity "
+                "(activity_id, client_id, torrent_hash, torrent_name, "
+                "activity_type, bytes_transferred, duration, "
+                "peers_connected, ratio_contribution, dino_earned, "
+                "croc_earned, timestamp) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (activity.activity_id, activity.client_id,
+                 activity.torrent_hash, activity.torrent_name,
+                 activity.activity_type, activity.bytes_transferred,
+                 activity.duration, activity.peers_connected,
+                 activity.ratio_contribution, activity.dino_earned,
+                 activity.croc_earned, int(activity.timestamp)))
+            if dino_earned > 0:
+                self._record_txn_conn(conn, activity.client_id, 'DINO',
+                                      dino_earned, 'earn', 'torrent',
+                                      activity.activity_id)
+            if croc_earned > 0:
+                self._record_txn_conn(conn, activity.client_id, 'CROC',
+                                      croc_earned, 'earn', 'torrent',
+                                      activity.activity_id)
+            self.prune_retention(conn=conn)
+            conn.commit()
+            return True
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def add_balance(self, client_id, dino=0.0, croc=0.0, green=0.0):
+        """Atomic increment; concurrent earners cannot lose updates."""
+        conn = sqlite3.connect(self.db_path, timeout=30)
+        try:
+            self._add_balance_conn(conn, client_id, dino, croc, green)
+            conn.commit()
+        finally:
+            conn.close()
+
+    def has_download_activity(self, client_id, torrent_hash) -> bool:
+        conn = sqlite3.connect(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM torrent_activity WHERE client_id=? "
+                "AND torrent_hash=? AND activity_type='download' LIMIT 1",
+                (client_id, torrent_hash)).fetchone()
+            return row is not None
+        finally:
+            conn.close()
     
     def save_token_balance(self, balance: TokenBalance):
         """Save token balance"""
@@ -326,7 +604,7 @@ class DinoEconomicsDatabase:
              redeemed_at, metadata)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
-            key.key_id, key.key_code, key.key_type.value, key.token_amount,
+            key.key_id, hashlib.sha256(key.key_code.encode()).hexdigest(), key.key_type.value, key.token_amount,
             key.token_type.value, int(key.created_at), int(key.expires_at),
             key.is_redeemed, key.redeemed_by,
             int(key.redeemed_at) if key.redeemed_at else None,
@@ -400,7 +678,11 @@ class DinoEconomicsEngine:
         self.config = config
         self.db = DinoEconomicsDatabase()
         
-        # Economics parameters
+        # Economics parameters. NOTE: these are legacy in-platform
+        # simulation parameters only. The authoritative validation-
+        # period credit rates live in earning_ledger.py (0.001 DINO
+        # and 0.01 CROC per siphoned verified MB, 1 egg per 10 MB);
+        # nothing here is a token entitlement or a market price.
         self.dino_rates = {
             'download_per_mb': 0.001,      # DINO per MB downloaded
             'upload_per_mb': 0.002,        # DINO per MB uploaded
@@ -424,8 +706,8 @@ class DinoEconomicsEngine:
         # VPS server tracking with burnage power system
         self.vps_metrics = {
             'continuous_rate_per_client': 0.00001,  # 0.001% converted to decimal
-            'bandwidth_cost_per_gb': 0.10,          # Cost per GB
-            'server_maintenance_cost': 50.0,        # Per hour
+            'bandwidth_cost_per_gb': 0.0,           # unknown; no cost is claimed
+            'server_maintenance_cost': 0.0,         # unknown; no cost is claimed
             'burnage_power_percentage': 0.1133,     # 11.33% burnage power from clients
             'vps_share_upload_download': 0.1133,    # 11.33% of all upload/download
             'egging_power_share': 0.1133,           # 11.33% of continuous egging power
@@ -450,6 +732,12 @@ class DinoEconomicsEngine:
     
     def register_client(self, client_id: str, premium_tier: str = 'free'):
         """Register client for economics tracking"""
+        if (client_id not in self.active_clients
+                and len(self.active_clients) >= MAX_ACTIVE_CLIENTS):
+            oldest = min(self.active_clients,
+                         key=lambda c: self.active_clients[c]['last_activity'])
+            del self.active_clients[oldest]
+            self.bandwidth_trackers.pop(oldest, None)
         # Initialize token balance if not exists
         balance = self.db.get_token_balance(client_id)
         if not balance:
@@ -483,10 +771,31 @@ class DinoEconomicsEngine:
         
         logger.info(f"Client registered for economics: {client_id} ({premium_tier})")
     
-    def update_bandwidth_metrics(self, client_id: str, upload_rate: float, 
+    def update_bandwidth_metrics(self, client_id: str, upload_rate: float,
                                 download_rate: float, bytes_uploaded: float = 0.0,
-                                bytes_downloaded: float = 0.0):
-        """Update bandwidth metrics for client"""
+                                bytes_downloaded: float = 0.0,
+                                elapsed_s: float = None):
+        """Update bandwidth metrics for client.
+
+        elapsed_s is the measured interval the rates/bytes cover
+        (batched callers accumulate up to 30 s before calling).
+        Without it the first batched call earned ~0 because the
+        engine timed from registration, not from the interval the
+        bytes actually moved over.
+        """
+        import math
+        for value in (upload_rate, download_rate,
+                      bytes_uploaded, bytes_downloaded):
+            if (not isinstance(value, (int, float))
+                    or isinstance(value, bool)
+                    or not math.isfinite(value) or value < 0):
+                raise ValueError("bandwidth metrics must be finite, >= 0")
+        if elapsed_s is not None and (
+                not isinstance(elapsed_s, (int, float))
+                or isinstance(elapsed_s, bool)
+                or not math.isfinite(elapsed_s)
+                or elapsed_s < 0 or elapsed_s > 3600):
+            raise ValueError("elapsed_s must be within 0..3600")
         if client_id not in self.bandwidth_trackers:
             self.register_client(client_id)
         
@@ -500,24 +809,27 @@ class DinoEconomicsEngine:
         tracker.total_downloaded += bytes_downloaded
         tracker.session_duration = current_time - self.active_clients[client_id]['session_start']
         
-        # Calculate and award continuous earnings
-        self.calculate_continuous_earnings(client_id, tracker)
-        
-        # Save metrics
-        self.db.save_bandwidth_metrics(tracker)
+        # Calculate/award earnings + save metrics in ONE transaction
+        # (apply_bandwidth_flush); was 4 connections / 4 commits.
+        self.calculate_continuous_earnings(
+            client_id, tracker, elapsed_s, save_metrics=True)
         tracker.last_update = current_time
         
         self.active_clients[client_id]['last_activity'] = current_time
     
-    def calculate_continuous_earnings(self, client_id: str, metrics: BandwidthMetrics):
+    def calculate_continuous_earnings(self, client_id: str, metrics: BandwidthMetrics, elapsed_s: float = None, save_metrics: bool = False):
         """Calculate continuous earnings from bandwidth"""
         # Get current balance
         balance = self.db.get_token_balance(client_id)
         if not balance:
+            if save_metrics:
+                self.db.save_bandwidth_metrics(metrics)
             return
         
         # Calculate earnings based on bandwidth usage
-        time_delta = time.time() - metrics.last_update
+        time_delta = (elapsed_s if elapsed_s is not None
+                      else time.time() - metrics.last_update)
+        time_delta = min(max(time_delta, 0.0), 3600.0)
         
         # DINO earnings from bandwidth
         upload_dino = (metrics.upload_rate * time_delta) * self.dino_rates['upload_per_mb']
@@ -529,39 +841,25 @@ class DinoEconomicsEngine:
         burnage_power = gross_dino * self.vps_metrics['burnage_power_percentage']
         net_dino = gross_dino - burnage_power
         
-        # Apply premium multiplier to net earnings
-        total_dino = net_dino * balance.premium_multiplier
+        # Premium is not available; no multiplier is applied.
+        total_dino = net_dino
         
-        # Track burnage power for VPS sustainability
-        self.track_vps_burnage(client_id, burnage_power, metrics.upload_rate + metrics.download_rate)
-        
-        # Update balance
-        balance.dino_balance += total_dino
-        balance.total_earned += total_dino
-        balance.last_updated = time.time()
-        
-        self.db.save_token_balance(balance)
-        
-        # Record transaction
-        if total_dino > 0:
-            self.db.record_token_transaction(
-                client_id=client_id,
-                token_type='DINO',
-                amount=total_dino,
-                transaction_type='earn',
-                source_type='bandwidth',
-                source_id='continuous_upload_download',
-                metadata={
-                    'upload_rate': metrics.upload_rate,
-                    'download_rate': metrics.download_rate,
-                    'time_delta': time_delta,
-                    'premium_multiplier': balance.premium_multiplier,
-                    'gross_dino': gross_dino,
-                    'burnage_power': burnage_power,
-                    'net_dino': net_dino,
-                    'vps_share_percentage': self.vps_metrics['burnage_power_percentage']
-                }
-            )
+        if burnage_power > 0:
+            logger.info(f"VPS burnage power: {burnage_power:.6f} DINO from {client_id}")
+        # Burnage row + balance + transaction + metrics: one transaction.
+        self.db.apply_bandwidth_flush(
+            client_id, metrics, total_dino, burnage_power,
+            metrics.upload_rate + metrics.download_rate,
+            {
+                'upload_rate': metrics.upload_rate,
+                'download_rate': metrics.download_rate,
+                'time_delta': time_delta,
+                'premium_multiplier': 1.0,
+                'gross_dino': gross_dino,
+                'burnage_power': burnage_power,
+                'net_dino': net_dino,
+                'vps_share_percentage': self.vps_metrics['burnage_power_percentage']
+            }, save_metrics=save_metrics)
     
     def track_vps_burnage(self, client_id: str, burnage_power: float, bandwidth_rate: float):
         """Track VPS burnage power for infrastructure sustainability"""
@@ -595,7 +893,16 @@ class DinoEconomicsEngine:
                                bytes_transferred: float, duration: float,
                                peers_connected: int = 1):
         """Record torrent activity and award tokens"""
+        if activity_type == 'download' and torrent_hash and \
+                self.db.has_download_activity(client_id, torrent_hash):
+            bal = self.db.get_token_balance(client_id)
+            return {'activity_id': None, 'dino_earned': 0.0,
+                    'croc_earned': 0.0, 'duplicate': True,
+                    'total_balance': {
+                        'dino': bal.dino_balance if bal else 0.0,
+                        'croc': bal.croc_balance if bal else 0.0}}
         activity_id = str(uuid.uuid4())
+        validation = None
         
         # Calculate token rewards
         dino_earned = 0.0
@@ -621,7 +928,7 @@ class DinoEconomicsEngine:
             
             # Green Eggs validation trigger (38% chance on download finish)
             download_value = bytes_transferred / (1024 * 1024)  # MB downloaded
-            is_premium = balance.premium_multiplier > 1.0
+            is_premium = False  # premium not available
             
             validation_triggered = self.green_eggs_validator.check_validation_chance(is_premium)
             validation_result = None
@@ -636,12 +943,19 @@ class DinoEconomicsEngine:
                 else:
                     logger.info(f"🥚 Green Egg validation failed for {client_id}: {validation_result.get('error', 'Unknown error')}") 
             
-            # Record validation attempt (successful or failed)
-            self.db.record_validation_attempt(client_id, download_value, validation_triggered, validation_result)
+            # Recorded inside the single activity flush below.
+            validation = (download_value, validation_triggered,
+                          validation_result, balance.dino_balance)
         
         if activity_type == 'seed':
-            # Calculate ratio contribution
-            ratio_contribution = min(bytes_transferred / max(1, bytes_transferred * 0.5), 5.0)
+            # Real ratio from measured totals; unknown ratio earns
+            # no bonus (the old formula always produced exactly 2.0).
+            tracker = self.bandwidth_trackers.get(client_id)
+            if tracker and tracker.total_downloaded > 0:
+                ratio_contribution = min(
+                    tracker.total_uploaded / tracker.total_downloaded, 5.0)
+            else:
+                ratio_contribution = 0.0
             
             if ratio_contribution >= 2.0:
                 croc_earned += self.croc_rates['high_ratio_bonus']
@@ -654,19 +968,7 @@ class DinoEconomicsEngine:
         else:
             ratio_contribution = 1.0
         
-        # Apply premium multiplier
-        dino_earned *= balance.premium_multiplier
-        croc_earned *= balance.premium_multiplier
-        
-        # Update balances
-        balance.dino_balance += dino_earned
-        balance.croc_balance += croc_earned
-        balance.total_earned += dino_earned + croc_earned
-        balance.last_updated = time.time()
-        
-        self.db.save_token_balance(balance)
-        
-        # Save activity
+        # Premium is not available; no multiplier.
         activity = TorrentActivity(
             activity_id=activity_id,
             client_id=client_id,
@@ -682,18 +984,19 @@ class DinoEconomicsEngine:
             timestamp=time.time()
         )
         
-        self.db.save_torrent_activity(activity)
-        
-        # Record transactions
-        if dino_earned > 0:
-            self.db.record_token_transaction(
-                client_id, 'DINO', dino_earned, 'earn', 'torrent', activity_id
-            )
-        
-        if croc_earned > 0:
-            self.db.record_token_transaction(
-                client_id, 'CROC', croc_earned, 'earn', 'torrent', activity_id
-            )
+        # Duplicate guard + validation + balance + activity +
+        # transactions in ONE transaction (was up to 5 commits, and a
+        # crash between them could award without recording activity,
+        # letting the same download earn again).
+        if not self.db.apply_torrent_activity_flush(
+                activity, dino_earned, croc_earned, validation):
+            bal = self.db.get_token_balance(client_id)
+            return {'activity_id': None, 'dino_earned': 0.0,
+                    'croc_earned': 0.0, 'duplicate': True,
+                    'total_balance': {
+                        'dino': bal.dino_balance if bal else 0.0,
+                        'croc': bal.croc_balance if bal else 0.0}}
+        balance = self.db.get_token_balance(client_id)
         
         logger.info(f"Torrent activity recorded: {client_id} earned {dino_earned:.4f} DINO, {croc_earned:.4f} CROC")
         
@@ -773,54 +1076,27 @@ class DinoEconomicsEngine:
         return boosted_eggs
     
     def track_vps_siphon_contribution(self, client_id: str, siphon_rate_kbps: float, bonus_eggs: float):
-        """Track client's VPS siphon contribution for metrics"""
+        """Track client's VPS siphon contribution for metrics.
+
+        Table creation/migration moved to init_database (was a CREATE
+        plus two failing ALTERs on every call).
+        """
         conn = sqlite3.connect(self.db.db_path)
-        cursor = conn.cursor()
-        
-        # Create siphon tracking table if not exists
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS vps_siphon_contributions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                client_id TEXT,
-                timestamp INTEGER,
-                siphon_rate_kbps REAL,
-                bonus_eggs_earned REAL,
-                egging_power_multiplier REAL,
-                vps_bandwidth_contributed_kbps REAL
-            )
-        """)
-        
-        # Migrate old table if needed (add new kbps columns)
         try:
-            cursor.execute("ALTER TABLE vps_siphon_contributions ADD COLUMN siphon_rate_kbps REAL DEFAULT 0.0")
-            cursor.execute("ALTER TABLE vps_siphon_contributions ADD COLUMN vps_bandwidth_contributed_kbps REAL DEFAULT 0.0")
-            
-            # Convert existing Mbps data to kbps if there are old records
-            cursor.execute("""
-                UPDATE vps_siphon_contributions 
-                SET siphon_rate_kbps = siphon_rate_mbps * 1000.0, 
-                    vps_bandwidth_contributed_kbps = vps_bandwidth_contributed * 1000.0
-                WHERE siphon_rate_kbps = 0.0 OR siphon_rate_kbps IS NULL
-            """)
-        except sqlite3.OperationalError:
-            # Columns already exist or table doesn't have old columns
-            pass
-        
-        # Record contribution
-        multiplier = self.active_clients[client_id].get('egging_power_multiplier', 1.0)
-        cursor.execute("""
-            INSERT INTO vps_siphon_contributions 
-            (client_id, timestamp, siphon_rate_kbps, bonus_eggs_earned, 
-             egging_power_multiplier, vps_bandwidth_contributed_kbps)
-            VALUES (?, ?, ?, ?, ?, ?)
-        """, (
-            client_id, int(time.time()), siphon_rate_kbps, bonus_eggs,
-            multiplier, siphon_rate_kbps * 60  # kbps * 60 seconds = kilobits per minute
-        ))
-        
-        conn.commit()
-        conn.close()
-    
+            multiplier = self.active_clients[client_id].get('egging_power_multiplier', 1.0)
+            conn.execute("""
+                INSERT INTO vps_siphon_contributions
+                (client_id, timestamp, siphon_rate_kbps, bonus_eggs_earned,
+                 egging_power_multiplier, vps_bandwidth_contributed_kbps)
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, (
+                client_id, int(time.time()), siphon_rate_kbps, bonus_eggs,
+                multiplier, siphon_rate_kbps * 60  # kbps * 60 seconds = kilobits per minute
+            ))
+            conn.commit()
+        finally:
+            conn.close()
+
     def award_green_eggs(self, client_id: str, source: str, amount: float = None):
         """Award green eggs to client with VPS siphon multiplier"""
         balance = self.db.get_token_balance(client_id)
@@ -859,7 +1135,7 @@ class DinoEconomicsEngine:
             {
                 'base_amount': base_amount,
                 'vps_siphon_multiplier': siphon_multiplier,
-                'premium_multiplier': balance.premium_multiplier,
+                'premium_multiplier': 1.0,
                 'final_amount': amount,
                 'siphon_rate_kbps': self.calculate_client_siphon_rate(client_id)
             }
@@ -877,7 +1153,7 @@ class DinoEconomicsEngine:
             return {'success': False, 'error': 'Insufficient Green Eggs balance'}
         
         # Stake the green eggs
-        result = self.green_eggs_validator.stake_green_eggs(amount)
+        result = self.green_eggs_validator.stake_green_eggs(amount, funded_externally=True)
         
         if result.get('success'):
             # Deduct from user's green egg balance
@@ -897,7 +1173,7 @@ class DinoEconomicsEngine:
     
     def claim_validation_rewards(self, client_id: str) -> Dict:
         """Claim pending validation rewards from Green Eggs staking"""
-        result = self.green_eggs_validator.claim_staking_rewards()
+        result = self.green_eggs_validator.claim_staking_rewards(funded_externally=True)
         
         if result.get('success'):
             reward_amount = result.get('amount', 0.0)
@@ -964,18 +1240,18 @@ class DinoEconomicsEngine:
         )
         
         self.db.save_redemption_key(key)
-        logger.info(f"Generated redemption key: {key_code} for {token_amount} {token_type.value}")
+        logger.info(f"Generated redemption key for {token_amount} {token_type.value} (code not logged)")
         
         return key
     
     def generate_key_code(self) -> str:
         """Generate unique key code"""
         # Generate format: DINO-XXXX-XXXX-XXXX
-        prefix = random.choice(['DINO', 'CROC', 'GEGA'])  # GEGA = Green Egg
+        prefix = secrets.choice(['DINO', 'CROC', 'GEGA'])  # GEGA = Green Egg
         parts = []
         
         for _ in range(3):
-            part = ''.join(random.choices('ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789', k=4))
+            part = ''.join(secrets.choice('ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789') for _ in range(4))
             parts.append(part)
         
         return f"{prefix}-{'-'.join(parts)}"
@@ -988,22 +1264,27 @@ class DinoEconomicsEngine:
         
         # Find key
         cursor.execute("""
-            SELECT * FROM redemption_keys 
+            SELECT * FROM redemption_keys
             WHERE key_code = ? AND is_redeemed = 0 AND expires_at > ?
-        """, (key_code, int(time.time())))
+        """, (hashlib.sha256(key_code.encode()).hexdigest(),
+              int(time.time())))
         
         key_data = cursor.fetchone()
         
         if not key_data:
+            conn.close()
             return {'error': 'Invalid or expired key'}
-        
-        # Mark as redeemed
+
+        # Atomic claim: only one concurrent redemption can win.
         cursor.execute("""
-            UPDATE redemption_keys 
+            UPDATE redemption_keys
             SET is_redeemed = 1, redeemed_by = ?, redeemed_at = ?
-            WHERE key_id = ?
+            WHERE key_id = ? AND is_redeemed = 0
         """, (client_id, int(time.time()), key_data['key_id']))
-        
+        if cursor.rowcount != 1:
+            conn.rollback()
+            conn.close()
+            return {'error': 'Invalid or expired key'}
         conn.commit()
         conn.close()
         
@@ -1016,17 +1297,12 @@ class DinoEconomicsEngine:
         token_type = key_data['token_type']
         amount = key_data['token_amount']
         
-        if token_type == 'DINO':
-            balance.dino_balance += amount
-        elif token_type == 'CROC':
-            balance.croc_balance += amount
-        elif token_type == 'GREEN_EGG':
-            balance.green_egg_balance += amount
-        
-        balance.total_earned += amount
-        balance.last_updated = time.time()
-        
-        self.db.save_token_balance(balance)
+        self.db.add_balance(
+            client_id,
+            dino=amount if token_type == 'DINO' else 0.0,
+            croc=amount if token_type == 'CROC' else 0.0,
+            green=amount if token_type == 'GREEN_EGG' else 0.0)
+        balance = self.db.get_token_balance(client_id)
         
         # Record transaction
         self.db.record_token_transaction(
@@ -1097,7 +1373,7 @@ class DinoEconomicsEngine:
                 'green_eggs': balance.green_egg_balance,
                 'total_earned': balance.total_earned
             },
-            'premium_multiplier': balance.premium_multiplier,
+            'premium_multiplier': 1.0,
             'bandwidth_info': bandwidth_info,
             'recent_transactions': recent_transactions,
             'recent_activity': recent_activity,

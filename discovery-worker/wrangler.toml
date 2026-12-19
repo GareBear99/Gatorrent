@@ -1,0 +1,18 @@
+name = "garebear-gatorrent-discovery"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+workers_dev = true
+
+# Deploy requires Gary approval. ROOT_PUBLIC_HEX is public material and
+# must be set from pool_trust.json at deploy time; it is intentionally
+# not filled with a live seed or account value in this local build.
+[vars]
+ROOT_PUBLIC_HEX = ""
+
+[[durable_objects.bindings]]
+name = "DISCOVERY"
+class_name = "DiscoveryRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["DiscoveryRoom"]

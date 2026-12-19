@@ -165,6 +165,7 @@ class PremiumSystem:
                 "payment_method": payment_method
             }
             self.payment_history.append(payment_record)
+            del self.payment_history[:-1000]  # bounded history: newest 1000 kept
 
             self.save_config()
             self.publish_state_snapshot()
@@ -216,6 +217,7 @@ class PremiumSystem:
                 "payment_method": payment_method
             }
             self.payment_history.append(payment_record)
+            del self.payment_history[:-1000]  # bounded history: newest 1000 kept
 
             self.save_config()
             self.publish_state_snapshot()
@@ -233,21 +235,18 @@ class PremiumSystem:
         return payment_result
 
     def _process_payment(self, amount: float, method: str, description: str) -> Dict:
-        """Process payment (demo implementation)"""
-        # In real implementation, integrate with payment processor
-        print(f"💳 Processing DEMO payment (no real charge): ${amount:.2f} via {method}")
-        print(f"   Description: {description}")
+        """No payment processor exists, so no purchase can succeed.
 
-        # Demo only: no real payment processor exists. Labelled as such
-        # here and in the dialog (Phase 7, D3) — never presented as a charge.
-        time.sleep(0.5)  # Simulate network delay
-
-        # For demo, always succeed
+        The previous demo implementation always succeeded without a
+        charge and granted boost/ad-removal for free. Premium is not
+        available in this build: every purchase attempt fails honestly,
+        nothing is charged, and no tier is activated.
+        """
         return {
-            "success": True,
-            "transaction_id": f"demo_{int(time.time())}",
+            "success": False,
+            "error": "Premium is not available in this build; no payment was taken and no tier was activated.",
             "amount": amount,
-            "method": method
+            "method": method,
         }
 
     def _validate_wallet_address(self, address: str) -> bool:

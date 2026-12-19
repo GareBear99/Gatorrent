@@ -73,7 +73,8 @@ def import_check():
     import pathlib
     names = []
     for p in sorted(pathlib.Path(HERE).glob("*.py")):
-        if p.name in SKIP_IMPORT or p.name == "Main.py":
+        if p.name in SKIP_IMPORT or p.name == "Main.py" or \
+                p.name.startswith("test_"):
             continue
         names.append(p.stem)
     for p in sorted(pathlib.Path(HERE, "GAT_Coin").glob("*.py")):
@@ -149,7 +150,7 @@ def launch_check():
     })
     xcb = "/tmp/xcb-libs/usr/lib/x86_64-linux-gnu"
     if os.path.isdir(xcb):
-        env["LD_LIBRARY_PATH"] = xcb + env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = xcb + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
 
     log_f = open(LOG, "w")
     log_f.write(f"=== smoke test launch {time.strftime('%FT%TZ', time.gmtime())} ===\n")

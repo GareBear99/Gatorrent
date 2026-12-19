@@ -27,6 +27,19 @@ from pathlib import Path
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+# Bounds (2026-12-12 waste audit). The :8080 server is normally absent
+# (not started by Main.py), so every caller must share one reachability
+# verdict instead of each paying its own timeout under the main lock,
+# and pending distributions must drain or drop, never accumulate.
+MAX_PENDING_DISTRIBUTIONS = 256
+PENDING_DISTRIBUTION_TTL = 7 * 86400.0
+MAX_LOADED_TRACKERS = 10000
+MAX_LOADED_MAPPINGS = 10000
+MAX_HASH_CHAIN = 16
+MAX_RECIPIENTS = 1000
+BREAKER_FAILURE_THRESHOLD = 3
+BREAKER_OPEN_SECONDS = 300.0
+
 
 @dataclass
 class ClientKeyMapping:
@@ -128,6 +141,14 @@ class EnhancedServerEggingSystem:
         # D1(b), same rule as the heartbeat: the :8080 sparkles fetch fails
         # every 30 s while no server is present. Log the first failure once.
         self._sparkles_unreachable_logged = False
+        # Shared localhost:8080 circuit breaker: all HTTP callers
+        # (sparkles, luck, distribution send, mapping sync, siphon
+        # allocation) consult/record the same reachability state.
+        self._breaker_lock = threading.Lock()
+        self._breaker_failures = 0
+        self._breaker_open_until = 0.0
+        self._pending_dropped = 0
+        self.announcement_log = []
 
         # Load existing data
         self.load_data()
@@ -137,8 +158,6 @@ class EnhancedServerEggingSystem:
         logger.info(f"  Client mappings: {len(self.client_key_mappings)}")
         logger.info(f"  Tracked eggs: {len(self.hash_egg_trackers)}")
 
-        # Initialize announcement system
-        self.announcement_log = []
 
     def init_database(self):
         """Initialize SQLite database for persistent storage"""
@@ -259,6 +278,20 @@ class EnhancedServerEggingSystem:
             )
         """)
 
+        for ddl in (
+            "CREATE INDEX IF NOT EXISTS idx_trackers_created "
+            "ON hash_egg_trackers(creation_timestamp DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_trackers_sender_created "
+            "ON hash_egg_trackers(sender_client_id, creation_timestamp DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_dist_pending "
+            "ON server_egg_distributions(server_processed, "
+            "completion_timestamp DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_dist_client "
+            "ON server_egg_distributions(client_id, completion_timestamp DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_mappings_updated "
+            "ON client_key_mappings(last_updated DESC)",
+        ):
+            cursor.execute(ddl)
         conn.commit()
         conn.close()
         logger.info("Enhanced egging database initialized")
@@ -270,7 +303,9 @@ class EnhancedServerEggingSystem:
         cursor = conn.cursor()
 
         # Load client key mappings
-        cursor.execute("SELECT * FROM client_key_mappings")
+        cursor.execute("SELECT * FROM client_key_mappings "
+                       "ORDER BY last_updated DESC LIMIT ?",
+                       (MAX_LOADED_MAPPINGS,))
         for row in cursor.fetchall():
             mapping = ClientKeyMapping(
                 client_id=row['client_id'],
@@ -287,7 +322,9 @@ class EnhancedServerEggingSystem:
             self.client_key_mappings[row['client_id']] = mapping
 
         # Load hash egg trackers
-        cursor.execute("SELECT * FROM hash_egg_trackers")
+        cursor.execute("SELECT * FROM hash_egg_trackers "
+                       "ORDER BY creation_timestamp DESC LIMIT ?",
+                       (MAX_LOADED_TRACKERS,))
         for row in cursor.fetchall():
             tracker = HashEggTracker(
                 egg_id=row['egg_id'],
@@ -301,7 +338,7 @@ class EnhancedServerEggingSystem:
                 creation_timestamp=row['creation_timestamp'],
                 consumption_timestamp=row['consumption_timestamp'],
                 download_source_url=row['download_source_url'],
-                hash_chain=json.loads(row['hash_chain']),
+                hash_chain=list(json.loads(row['hash_chain']) or [])[-MAX_HASH_CHAIN:],
                 server_validated=bool(row['server_validated']),
                 last_sender_validated=bool(row['last_sender_validated']),
                 is_green_egg=bool(row['is_green_egg']),
@@ -310,8 +347,134 @@ class EnhancedServerEggingSystem:
             )
             self.hash_egg_trackers[row['egg_id']] = tracker
 
+        # Reload unprocessed distributions, bounded: pending used to
+        # be memory-only and never drained, so it only ever grew.
+        cursor.execute(
+            "SELECT * FROM server_egg_distributions "
+            "WHERE server_processed = 0 "
+            "ORDER BY completion_timestamp DESC LIMIT ?",
+            (MAX_PENDING_DISTRIBUTIONS,))
+        for row in cursor.fetchall():
+            try:
+                recipients = json.loads(row['recipients']) or []
+            except Exception:
+                recipients = []
+            dist = ServerEggDistribution(
+                distribution_id=row['distribution_id'],
+                download_type=row['download_type'],
+                download_url=row['download_url'],
+                download_size_mb=row['download_size_mb'],
+                client_id=row['client_id'],
+                client_key_id=row['client_key_id'],
+                eggs_generated=row['eggs_generated'],
+                crocs_generated=row['crocs_generated'],
+                dinos_generated=row['dinos_generated'],
+                completion_timestamp=row['completion_timestamp'],
+                luck_factor_applied=row['luck_factor_applied'],
+                recipients=list(recipients)[:MAX_RECIPIENTS],
+                distribution_hash=row['distribution_hash'],
+                server_processed=bool(row['server_processed']),
+                green_egg_found=bool(row['green_egg_found']),
+                green_egg_gat_reward=row['green_egg_gat_reward'],
+                green_egg_luck_used=row['green_egg_luck_used'],
+            )
+            self.pending_distributions[dist.distribution_id] = dist
+        self._prune_pending_locked()
+
         conn.close()
         logger.info(f"Loaded {len(self.client_key_mappings)} client mappings and {len(self.hash_egg_trackers)} egg trackers")
+
+    # -- shared :8080 reachability (circuit breaker) --------------------
+    def _http(self, method, url, **kwargs):
+        """One gated HTTP call. Returns the response, or None when the
+        breaker is open (server known-unreachable; no timeout paid).
+        Connection errors re-raise so callers keep their logging, and
+        count toward opening the breaker. Any HTTP response proves
+        reachability and closes it."""
+        with self._breaker_lock:
+            if time.time() < self._breaker_open_until:
+                return None
+        try:
+            response = getattr(requests, method)(url, **kwargs)
+        except Exception:
+            with self._breaker_lock:
+                self._breaker_failures += 1
+                if (self._breaker_failures >= BREAKER_FAILURE_THRESHOLD
+                        and time.time() >= self._breaker_open_until):
+                    self._breaker_open_until = (
+                        time.time() + BREAKER_OPEN_SECONDS)
+                    logger.warning(
+                        f"Server {self.server_url} unreachable; circuit "
+                        f"open {BREAKER_OPEN_SECONDS:.0f}s, HTTP calls "
+                        f"skipped until then")
+            raise
+        with self._breaker_lock:
+            self._breaker_failures = 0
+            self._breaker_open_until = 0.0
+        return response
+
+    def server_reachable(self) -> bool:
+        with self._breaker_lock:
+            return time.time() >= self._breaker_open_until
+
+    # -- bounded pending distributions ----------------------------------
+    def _prune_pending_locked(self):
+        """Drop expired, then oldest beyond cap. Caller holds lock
+        (or is in __init__/load). DB rows stay; only the in-memory
+        retry queue is bounded."""
+        now = time.time()
+        expired = [k for k, d in self.pending_distributions.items()
+                   if now - d.completion_timestamp
+                   > PENDING_DISTRIBUTION_TTL]
+        for k in expired:
+            del self.pending_distributions[k]
+        excess = len(self.pending_distributions) - MAX_PENDING_DISTRIBUTIONS
+        if excess > 0:
+            oldest = sorted(self.pending_distributions.values(),
+                            key=lambda d: d.completion_timestamp)[:excess]
+            for d in oldest:
+                del self.pending_distributions[d.distribution_id]
+            expired.extend(d.distribution_id for d in oldest)
+        if expired:
+            self._pending_dropped += len(expired)
+            # Log first drop, then every 100th: a full queue with a
+            # dead server must not log per completion.
+            if self._pending_dropped > len(expired) and \
+                    self._pending_dropped % 100 >= len(expired):
+                return
+            logger.warning(
+                f"Dropped {len(expired)} pending distributions "
+                f"(expired/over cap; total dropped "
+                f"{self._pending_dropped}, DB rows retained)")
+
+    def _remember_pending_locked(self, distribution):
+        self.pending_distributions[distribution.distribution_id] = distribution
+        self._prune_pending_locked()
+
+    def _remember_tracker_locked(self, tracker):
+        self.hash_egg_trackers[tracker.egg_id] = tracker
+        while len(self.hash_egg_trackers) > MAX_LOADED_TRACKERS:
+            oldest = min(self.hash_egg_trackers.values(),
+                         key=lambda t: t.creation_timestamp)
+            del self.hash_egg_trackers[oldest.egg_id]
+
+    def drain_pending_distributions(self, limit: int = 16) -> int:
+        """Send up to `limit` pending distributions, HTTP outside the
+        main lock. Stops at the first failure (server down / breaker
+        open) so a dead server costs at most one gated call. Sent
+        entries are removed; the rest stay bounded by cap/TTL."""
+        with self.lock:
+            self._prune_pending_locked()
+            batch = list(self.pending_distributions.values())[:max(0, limit)]
+        sent = 0
+        for distribution in batch:
+            if not self._send_distribution_to_server(distribution):
+                break
+            with self.lock:
+                self.pending_distributions.pop(
+                    distribution.distribution_id, None)
+            sent += 1
+        return sent
 
     def register_client_key_mapping(self, client_id: str, client_key_id: str) -> ClientKeyMapping:
         """Register or update client ID to key mapping"""
@@ -337,11 +500,16 @@ class EnhancedServerEggingSystem:
             self.client_key_mappings[client_id] = mapping
             self._save_client_mapping(mapping)
 
-            # Notify server of new mapping
-            self._sync_client_mapping_to_server(mapping)
+        # Notify server of new mapping: HTTP outside the main lock.
+        if self._sync_client_mapping_to_server(mapping):
+            with self.lock:
+                if self.client_key_mappings.get(client_id) is mapping:
+                    mapping.server_validated = True
+                    mapping.server_validation_timestamp = time.time()
+                    self._save_client_mapping(mapping)
 
-            logger.info(f"Registered client key mapping: {client_id} -> {client_key_id}")
-            return mapping
+        logger.info(f"Registered client key mapping: {client_id} -> {client_key_id}")
+        return mapping
 
     def update_client_id(self, old_client_id: str, new_client_id: str) -> bool:
         """Update client ID while maintaining key backing"""
@@ -373,11 +541,11 @@ class EnhancedServerEggingSystem:
             self._delete_client_mapping(old_client_id)
             self._save_client_mapping(new_mapping)
 
-            # Notify server of ID change
-            self._sync_client_id_change_to_server(old_client_id, new_client_id, new_mapping)
+        # Notify server of ID change: HTTP outside the main lock.
+        self._sync_client_id_change_to_server(old_client_id, new_client_id, new_mapping)
 
-            logger.info(f"Updated client ID: {old_client_id} -> {new_client_id} (key: {new_mapping.client_key_id})")
-            return True
+        logger.info(f"Updated client ID: {old_client_id} -> {new_client_id} (key: {new_mapping.client_key_id})")
+        return True
 
     def create_hash_egg_for_download(self, client_id: str, download_url: str,
                                    download_type: str, size_mb: float) -> Optional[HashEggTracker]:
@@ -418,7 +586,7 @@ class EnhancedServerEggingSystem:
                 hash_chain=[egg_hash]
             )
 
-            self.hash_egg_trackers[egg_id] = tracker
+            self._remember_tracker_locked(tracker)
             self._save_hash_egg_tracker(tracker)
 
             logger.info(f"Created {egg_type} egg {egg_id} for download: {download_url}")
@@ -459,7 +627,7 @@ class EnhancedServerEggingSystem:
                 green_egg_luck_factor=luck_factor
             )
 
-            self.hash_egg_trackers[egg_id] = tracker
+            self._remember_tracker_locked(tracker)
             self._save_hash_egg_tracker(tracker)
 
             logger.info(f"🟢 Created GREEN egg {egg_id} with {gat_reward:.2f} GAT reward for: {download_url}")
@@ -477,13 +645,16 @@ class EnhancedServerEggingSystem:
             if client_id not in self.client_key_mappings:
                 logger.error(f"Cannot process completion: client {client_id} not mapped")
                 return None
+        # Luck factor HTTP outside the main lock (breaker-gated).
+        luck_factor = self._get_client_luck_factor_from_server(client_id)
+        with self.lock:
+            if client_id not in self.client_key_mappings:
+                logger.error(f"Cannot process completion: client {client_id} not mapped")
+                return None
 
             mapping = self.client_key_mappings[client_id]
             distribution_id = str(uuid.uuid4())
             timestamp = time.time()
-
-            # Get luck factor from server
-            luck_factor = self._get_client_luck_factor_from_server(client_id)
 
             # Calculate eggs based on size, type, and luck
             base_eggs = max(1, int(size_mb / 50.0))  # 1 egg per 50MB
@@ -569,7 +740,7 @@ class EnhancedServerEggingSystem:
                 green_egg_luck_used=green_egg_luck_used
             )
 
-            self.pending_distributions[distribution_id] = distribution
+            self._remember_pending_locked(distribution)
             self._save_server_distribution(distribution)
 
             # Announce the reward distribution
@@ -579,9 +750,15 @@ class EnhancedServerEggingSystem:
             if green_egg_found:
                 logger.info(f"🟢 GREEN EGG bonus: {green_egg_gat_reward:.2f} GAT tokens")
 
-            return distribution
+        # Drain pending (including this one) outside the lock; a dead
+        # server costs one breaker-gated call, then silence.
+        try:
+            self.drain_pending_distributions(limit=4)
+        except Exception as e:
+            logger.warning(f"Pending distribution drain failed: {e}")
+        return distribution
 
-    def start_sparkles_fetch(self, client_id: str, interval: float = 30.0):
+    def start_sparkles_fetch(self, client_id: str, interval: float = 300.0):
         """Start (or retarget) the background sparkles/luck fetch thread (S5).
 
         The fetch thread owns all sync HTTP for this data. Call once the
@@ -605,26 +782,38 @@ class EnhancedServerEggingSystem:
             self._fetch_thread = None
 
     def _sparkles_fetch_loop(self):
-        """Background fetch loop: fetch, publish snapshot, wait (S5)."""
+        """Fetch once, then refresh rarely; failures back off.
+
+        No heartbeat: success waits at least five minutes, failure
+        doubles from one minute to a thirty-minute cap. Local snapshot
+        remains available between fetches.
+        """
+        backoff = 60.0
         while not self._fetch_stop.is_set():
             client_id = self._fetch_client_id
+            wait = max(300.0, getattr(self, '_fetch_interval', 300.0))
             if client_id:
                 snapshot = self._fetch_sparkles_from_server(client_id)
                 if snapshot is None:
                     snapshot = self._get_local_sparkles_luck(client_id)
+                    wait = backoff
+                    backoff = min(1800.0, backoff * 2)
+                else:
+                    backoff = 60.0
                 snapshot = dict(snapshot)
                 snapshot['client_id'] = client_id
                 self.sparkles_buffer.publish(snapshot)
-            self._fetch_stop.wait(getattr(self, '_fetch_interval', 30.0))
+            self._fetch_stop.wait(wait)
 
     def _fetch_sparkles_from_server(self, client_id: str) -> Optional[Dict[str, Any]]:
         """One sync fetch from the server (fetch thread only -- never the UI thread)."""
         try:
-            response = requests.get(
+            response = self._http(
+                "get",
                 f"{self.server_url}/api/client/{client_id}/sparkles-luck",
                 timeout=5
             )
-            if response.status_code == 200:
+            if response is not None and response.status_code == 200:
                 server_data = response.json()
                 if self._sparkles_unreachable_logged:
                     logger.info("Server sparkles/luck fetch recovered")
@@ -689,12 +878,13 @@ class EnhancedServerEggingSystem:
     def _get_client_luck_factor_from_server(self, client_id: str) -> float:
         """Get luck factor from server for calculations"""
         try:
-            response = requests.get(
+            response = self._http(
+                "get",
                 f"{self.server_url}/api/client/{client_id}/luck-factor",
                 timeout=3
             )
 
-            if response.status_code == 200:
+            if response is not None and response.status_code == 200:
                 data = response.json()
                 return data.get('luck_factor', 1.0)
 
@@ -703,8 +893,8 @@ class EnhancedServerEggingSystem:
 
         return 1.0  # Default no luck bonus
 
-    def _send_distribution_to_server(self, distribution: ServerEggDistribution):
-        """Send distribution to server for processing"""
+    def _send_distribution_to_server(self, distribution: ServerEggDistribution) -> bool:
+        """Send distribution to server; True only if server processed it."""
         try:
             payload = {
                 'distribution_id': distribution.distribution_id,
@@ -720,23 +910,29 @@ class EnhancedServerEggingSystem:
                 'distribution_hash': distribution.distribution_hash
             }
 
-            response = requests.post(
+            response = self._http(
+                "post",
                 f"{self.server_url}/api/egging/distribute",
                 json=payload,
                 timeout=10
             )
 
+            if response is None:
+                return False  # breaker open; stays pending, bounded
             if response.status_code == 200:
                 result = response.json()
-                distribution.recipients = result.get('recipients', [])
+                distribution.recipients = list(
+                    result.get('recipients', []) or [])[:MAX_RECIPIENTS]
                 distribution.server_processed = True
                 self._save_server_distribution(distribution)
                 logger.info(f"Distribution {distribution.distribution_id} processed by server")
-            else:
-                logger.error(f"Server distribution failed: {response.status_code}")
+                return True
+            logger.error(f"Server distribution failed: {response.status_code}")
+            return False
 
         except Exception as e:
             logger.error(f"Failed to send distribution to server: {e}")
+            return False
 
     def _sync_client_mapping_to_server(self, mapping: ClientKeyMapping):
         """Sync client key mapping to server"""
@@ -749,20 +945,20 @@ class EnhancedServerEggingSystem:
                 'wallet_address': mapping.wallet_address
             }
 
-            response = requests.post(
+            response = self._http(
+                "post",
                 f"{self.server_url}/api/client/register-mapping",
                 json=payload,
                 timeout=5
             )
 
-            if response.status_code == 200:
-                mapping.server_validated = True
-                mapping.server_validation_timestamp = time.time()
-                self._save_client_mapping(mapping)
+            if response is not None and response.status_code == 200:
                 logger.info(f"Client mapping synced to server: {mapping.client_id}")
+                return True
 
         except Exception as e:
             logger.warning(f"Failed to sync client mapping to server: {e}")
+        return False
 
     def _sync_client_id_change_to_server(self, old_client_id: str, new_client_id: str,
                                        mapping: ClientKeyMapping):
@@ -775,17 +971,20 @@ class EnhancedServerEggingSystem:
                 'validation_hash': mapping.validation_hash
             }
 
-            response = requests.post(
+            response = self._http(
+                "post",
                 f"{self.server_url}/api/client/update-id",
                 json=payload,
                 timeout=5
             )
 
-            if response.status_code == 200:
+            if response is not None and response.status_code == 200:
                 logger.info(f"Client ID change synced to server: {old_client_id} -> {new_client_id}")
+                return True
 
         except Exception as e:
             logger.warning(f"Failed to sync client ID change to server: {e}")
+        return False
 
     def _save_client_mapping(self, mapping: ClientKeyMapping):
         """Save client mapping to database"""
@@ -937,6 +1136,7 @@ class EnhancedServerEggingSystem:
             }
 
             self.announcement_log.append(announcement)
+            del self.announcement_log[:-500]  # bounded history: newest 500 kept
             logger.info(f"[GREEN_EGG_ANNOUNCEMENT] {announcement['message']}")
 
             # Keep only last 50 announcements
@@ -951,7 +1151,8 @@ class EnhancedServerEggingSystem:
         """Request siphoned eggs from server for download completion"""
         try:
             # Request server to allocate siphoned eggs for this completion
-            response = requests.post(
+            response = self._http(
+                "post",
                 f"{self.server_url}/api/egg/request_siphoned_allocation",
                 json={
                     'client_id': client_id,
@@ -963,11 +1164,11 @@ class EnhancedServerEggingSystem:
                 timeout=10
             )
 
-            if response.status_code == 200:
+            if response is not None and response.status_code == 200:
                 allocation = response.json()
                 logger.info(f"[SIPHONED_EGGS] Server allocated {allocation.get('siphoned_eggs_used', 0)} eggs for {download_type} completion")
                 return allocation
-            else:
+            elif response is not None:
                 logger.warning(f"[SIPHONED_EGGS] Server rejected allocation request: {response.status_code}")
 
         except Exception as e:
@@ -1007,7 +1208,7 @@ class EnhancedServerEggingSystem:
                     server_validated=True
                 )
 
-                self.hash_egg_trackers[tracker.egg_id] = tracker
+                self._remember_tracker_locked(tracker)
                 self._save_hash_egg_tracker(tracker)
 
                 logger.info(f"[SIPHONED_TRACKING] Tracked completion egg {egg_hash[:16]}... from provider {provider_client_id[:12]}...")
@@ -1098,6 +1299,7 @@ class EnhancedServerEggingSystem:
             }
 
             self.announcement_log.append(announcement)
+            del self.announcement_log[:-500]  # bounded history: newest 500 kept
 
             # Log prominently
             emoji = '🦕' if reward_type == 'DINO' else '🐊'
@@ -1154,6 +1356,7 @@ class EnhancedServerEggingSystem:
             }
 
             self.announcement_log.append(announcement)
+            del self.announcement_log[:-500]  # bounded history: newest 500 kept
 
             # Log prominently
             logger.info("")

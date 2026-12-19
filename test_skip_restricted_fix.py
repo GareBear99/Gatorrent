@@ -82,6 +82,8 @@ def _bare_worker():
     w.max_retries = 3
     w.retry_delay_base = 2
     w.running = True
+    w.paused = False
+    w._sleep_interruptible = lambda *a, **k: None
     w.is_playlist = True
     w.failed_items = []
     w.successful_items = []
@@ -218,18 +220,39 @@ class TestPerItemSkipAndContinue(unittest.TestCase):
         r.stdout = stdout
         return r
 
+    def _fake_spawn(self, results):
+        """download_single_item_with_retry spawns via _spawn_child
+        (Popen + poll), stderr to a temp file. Fake that seam:
+        each call writes the next result's stderr and exits with
+        its returncode. Returns the call counter dict."""
+        calls = {"n": 0}
+        queue = list(results)
+
+        def spawn(cmd, stdout=None, stderr=None, cwd=None):
+            calls["n"] += 1
+            r = queue.pop(0)
+            if stderr is not None and r.stderr:
+                stderr.write(r.stderr.encode())
+                stderr.flush()
+            proc = mock.Mock()
+            proc.returncode = r.returncode
+            proc.wait = lambda timeout=None: r.returncode
+            return proc
+
+        return spawn, calls
+
     def test_age_restricted_item_skips_after_one_attempt(self):
         w = _bare_worker()
         age_err = self._run_result(
             1, "ERROR: [youtube] abc: Sign in to confirm your age.")
-        with mock.patch.object(Main.subprocess, "run",
-                               return_value=age_err) as run:
-            ok, status, reason = w.download_single_item_with_retry(
-                {"title": "Age Gated", "url": "https://www.youtube.com/watch?v=abc"},
-                tempfile.mkdtemp(), 1, 3)
+        spawn, calls = self._fake_spawn([age_err])
+        w._spawn_child = spawn
+        ok, status, reason = w.download_single_item_with_retry(
+            {"title": "Age Gated", "url": "https://www.youtube.com/watch?v=abc"},
+            tempfile.mkdtemp(), 1, 3)
         self.assertFalse(ok)
         self.assertEqual(status, "skipped")
-        self.assertEqual(run.call_count, 1,
+        self.assertEqual(calls["n"], 1,
                          "restricted item must not be retried")
         self.assertEqual(len(w.skipped_items), 1)
         self.assertEqual(w.skipped_items[0]["index"], 1)
@@ -244,19 +267,14 @@ class TestPerItemSkipAndContinue(unittest.TestCase):
         good = self._run_result(0, "", "")
         w._verify_download_success = lambda *a, **k: True
         w._get_expected_filename = lambda *a, **k: "002 - Good Track.mp4"
-        calls = {"n": 0}
-
-        def fake_run(*a, **k):
-            calls["n"] += 1
-            return age_err if calls["n"] == 1 else good
-
-        with mock.patch.object(Main.subprocess, "run", side_effect=fake_run):
-            ok1, status1, _ = w.download_single_item_with_retry(
-                {"title": "Age Gated", "url": "https://www.youtube.com/watch?v=abc"},
-                tempfile.mkdtemp(), 1, 3)
-            ok2, status2, _ = w.download_single_item_with_retry(
-                {"title": "Good Track", "url": "https://www.youtube.com/watch?v=ok1"},
-                tempfile.mkdtemp(), 2, 3)
+        spawn, calls = self._fake_spawn([age_err, good])
+        w._spawn_child = spawn
+        ok1, status1, _ = w.download_single_item_with_retry(
+            {"title": "Age Gated", "url": "https://www.youtube.com/watch?v=abc"},
+            tempfile.mkdtemp(), 1, 3)
+        ok2, status2, _ = w.download_single_item_with_retry(
+            {"title": "Good Track", "url": "https://www.youtube.com/watch?v=ok1"},
+            tempfile.mkdtemp(), 2, 3)
         self.assertEqual((ok1, status1), (False, "skipped"))
         self.assertEqual((ok2, status2), (True, "success"))
         self.assertEqual(len(w.skipped_items), 1)

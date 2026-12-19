@@ -5,7 +5,9 @@
 # imported by bandwidth_contribution.py), aiohttp and psutil (both
 # imported by the shipped tree but previously missing here).
 
-# Media Player
+# Media Player / GUI (Main.py imports PyQt5 unconditionally)
+PyQt5>=5.15
+PyQtWebEngine>=5.15  # integrated browser (Main.py QtWebEngine imports)
 python-vlc>=3.0.0
 
 # BitTorrent Client
@@ -33,8 +35,6 @@ qrcode[pil]>=7.4.2
 # System Notifications (optional)
 plyer>=2.1.0
 
-# Cross-platform file system events
-watchdog>=3.0.0
 
 # JSON handling (built-in, but explicit for clarity)
 # json - built-in module
@@ -51,14 +51,6 @@ Flask>=2.0.0
 # Cryptographic library
 cryptography>=3.0.0
 
-# WebSocket client
-websocket-client>=1.0.0
-
-# Plotting library
-matplotlib>=3.5.0
-
-# Web browser automation
-selenium>=4.0.0
-
-# SSH client
-paramiko>=2.8.0
+# Optional, macOS only: pyobjc provides Foundation.NSBundle for the
+# dock-name behaviour; the app runs without it.
+# pyobjc-framework-Cocoa; sys_platform == "darwin"

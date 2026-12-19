@@ -9,8 +9,17 @@ import os
 import time
 import threading
 import json
+from collections import deque
 from datetime import datetime
 from PyQt5 import QtWidgets, QtCore, QtGui
+
+# Bounds: entries, document blocks and message size are all capped so
+# a long-running (or repeatedly reopened) logger cannot grow without
+# limit.  Closing the window removes its global log listener and stops
+# its timer (see closeEvent/_teardown_monitoring).
+MAX_LOG_ENTRIES = 1000
+MAX_LOG_BLOCKS = 1000
+MAX_LOG_MESSAGE_CHARS = 2000
 
 class TestLogger(QtWidgets.QMainWindow):
     # Signals for thread-safe logging
@@ -20,7 +29,10 @@ class TestLogger(QtWidgets.QMainWindow):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.parent_app = parent
-        self.log_entries = []
+        self.log_entries = deque(maxlen=MAX_LOG_ENTRIES)
+        self._log_listener = None
+        self._monitoring_active = False
+        self.update_timer = None
         self.stats = {
             'total_events': 0,
             'downloads_started': 0,
@@ -281,9 +293,10 @@ class TestLogger(QtWidgets.QMainWindow):
         controls_layout.addStretch()
         realtime_layout.addLayout(controls_layout)
         
-        # Log display
+        # Log display (document blocks capped: appends drop the oldest)
         self.log_display = QtWidgets.QTextEdit()
         self.log_display.setReadOnly(True)
+        self.log_display.document().setMaximumBlockCount(MAX_LOG_BLOCKS)
         realtime_layout.addWidget(self.log_display)
         
         self.tab_widget.addTab(realtime_widget, "🔴 Real-Time Log")
@@ -324,9 +337,10 @@ class TestLogger(QtWidgets.QMainWindow):
         error_summary.setStyleSheet("color: #ff6b6b; margin-bottom: 10px;")
         error_layout.addWidget(error_summary)
         
-        # Error display
+        # Error display (document blocks capped, as above)
         self.error_display = QtWidgets.QTextEdit()
         self.error_display.setReadOnly(True)
+        self.error_display.document().setMaximumBlockCount(MAX_LOG_BLOCKS)
         error_layout.addWidget(self.error_display)
         
         self.tab_widget.addTab(error_widget, "⚠️ Error Analysis")
@@ -385,23 +399,63 @@ class TestLogger(QtWidgets.QMainWindow):
         main_layout.addLayout(footer_layout)
 
     def setup_monitoring(self):
-        """Setup monitoring of parent application"""
+        """Setup monitoring of parent application (idempotent)."""
+        if self._monitoring_active:
+            return
+        self._monitoring_active = True
         if self.parent_app:
-            # Hook into the parent app's logging system
+            # Hook into the parent app's logging system, remembering
+            # the exact listener so closeEvent can remove it again.
             try:
-                # Add our logger to the global log listeners
                 from Main import log_listeners
-                log_listeners.append(self.capture_log_event)
-            except:
+                listener = self.capture_log_event
+                if listener not in log_listeners:
+                    log_listeners.append(listener)
+                self._log_listener = listener
+            except Exception:
+                self._log_listener = None
+
+        # Start update timer (created once, restarted on re-show)
+        if self.update_timer is None:
+            self.update_timer = QtCore.QTimer(self)
+            self.update_timer.timeout.connect(self.update_displays)
+        if not self.update_timer.isActive():
+            self.update_timer.start(1000)  # Update every second
+
+    def _teardown_monitoring(self):
+        """Remove the global log listener and stop the timer.
+
+        Without this, every opened-then-closed logger stayed in
+        Main.log_listeners forever (receiving every log event into an
+        invisible window) and its 1 s timer ran for the life of the app.
+        Idempotent; showEvent re-registers if the window is reopened.
+        """
+        self._monitoring_active = False
+        if self._log_listener is not None:
+            try:
+                from Main import log_listeners
+                while self._log_listener in log_listeners:
+                    log_listeners.remove(self._log_listener)
+            except Exception:
                 pass
-        
-        # Start update timer
-        self.update_timer = QtCore.QTimer()
-        self.update_timer.timeout.connect(self.update_displays)
-        self.update_timer.start(1000)  # Update every second
+            self._log_listener = None
+        if self.update_timer is not None and self.update_timer.isActive():
+            self.update_timer.stop()
+
+    def closeEvent(self, event):
+        self._teardown_monitoring()
+        super().closeEvent(event)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._monitoring_active:
+            self.setup_monitoring()
 
     def capture_log_event(self, message):
         """Capture log events from the main application"""
+        if not self._monitoring_active:
+            return
+        message = str(message)[:MAX_LOG_MESSAGE_CHARS]
         timestamp = time.strftime("%H:%M:%S")
         
         # Parse log level and category
@@ -432,12 +486,12 @@ class TestLogger(QtWidgets.QMainWindow):
         """Thread-safe method to add log entry"""
         timestamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
         
-        # Add to log entries
+        # Add to log entries (deque maxlen drops the oldest at the cap)
         entry = {
             'timestamp': timestamp,
-            'level': level,
-            'category': category,
-            'message': message
+            'level': str(level)[:64],
+            'category': str(category)[:64],
+            'message': str(message)[:MAX_LOG_MESSAGE_CHARS]
         }
         self.log_entries.append(entry)
         

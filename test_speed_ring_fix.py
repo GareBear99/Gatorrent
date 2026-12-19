@@ -159,6 +159,7 @@ class TestSpeedManager(unittest.TestCase):
         self.mgr.publish_torrent_speed("t1", 2_000_000, 500_000)
         time.sleep(1.05)
         self.mgr.publish_torrent_speed("t1", 2_000_000, 500_000)
+        self.mgr.flush_economy()  # samples batch up to 30 s live
         summary = engine.get_client_economics_summary(client_id)
         # Summary shape: token_balances: {dino, croc, ...}.
         dino = summary.get("token_balances", {}).get("dino", 0.0)

@@ -1,9 +1,26 @@
-import sys, os, json, time, threading, subprocess, shutil, queue, glob, re, hashlib, random, string, traceback, urllib.parse
+import sys, os, json, time, threading, subprocess, shutil, queue, glob, re, hashlib, random, string, traceback, urllib.parse, platform
+
+# WebEngine/Chromium flags must be in the environment before Qt imports
+# and before the first QWebEngineView spawns its renderer process.
+# Keep them minimal and non-contradictory: the previous late overwrite
+# combined --disable-gpu with --disable-software-rasterizer (plus
+# --enable-gpu-rasterization and VizDisplayCompositor off), leaving
+# Chromium no rasterizer/compositor path on macOS, so the browser pane
+# painted nothing at all -- a uniform blank pane with an empty URL bar
+# (Gary's 2026-12-18 Mac screenshot). Never disable both rasterizers.
+if sys.platform == 'darwin':
+    os.environ.setdefault('QTWEBENGINE_DISABLE_SANDBOX', '1')
+    os.environ.setdefault(
+        'QTWEBENGINE_CHROMIUM_FLAGS',
+        '--no-sandbox --disable-dev-shm-usage '
+        '--autoplay-policy=no-user-gesture-required')
 from datetime import datetime
 from typing import Dict, Optional
 
 # Shared triple-buffer / bounded-queue primitives (gatorrent_common.py)
-from gatorrent_common import BoundedQueue, TripleBuffer, save_secret_json
+from gatorrent_common import (BoundedQueue, TripleBuffer, save_secret_json,
+                             SharedResource, SingleInstanceLock,
+                             bounded_append, bounded_extend)
 
 # Import format utilities for proper unit display
 try:
@@ -52,6 +69,55 @@ except ImportError:
 
 # DINO/CROC economics engine (wired to real speed by this fix; it
 # previously had no live-app caller at all -- only test code fed it).
+# Pooled server client: Live Network Status IS the pool connection.
+# Single ad-window portal: one slot, managed by ad_config.json (ad_portal.py).
+try:
+    from ad_portal import SingleAdWindow, refresh_remote_config
+    AD_PORTAL_AVAILABLE = True
+except ImportError:
+    AD_PORTAL_AVAILABLE = False
+    refresh_remote_config = None
+    print("⚠️ Ad portal not available")
+
+# Release updater: boot check + prompt panel + recorded authorizations
+# (updater.py).  Checks GitHub releases/latest off the GUI thread.
+try:
+    import updater as _updater
+    UPDATER_AVAILABLE = True
+except ImportError:
+    _updater = None
+    UPDATER_AVAILABLE = False
+    print("⚠️ Updater not available")
+
+# Security & Permissions tab (security_settings.py): explains the
+# macOS TCC re-ask (ad-hoc identity) and shows the authorization
+# ledger.  Pure logic; the tab itself is built in SettingsDialog.
+try:
+    import security_settings as _security
+    SECURITY_SETTINGS_AVAILABLE = True
+except ImportError:
+    _security = None
+    SECURITY_SETTINGS_AVAILABLE = False
+
+try:
+    from pool_client import start_pool_client
+    POOL_CLIENT_AVAILABLE = True
+except ImportError:
+    POOL_CLIENT_AVAILABLE = False
+    print("⚠️ Pool client not available")
+
+# Browser homepage/dashboard on the server-detected side
+# (browser_dashboard.py): direct pool detection + public heartbeat.
+try:
+    from browser_dashboard import (PUBLIC_PAGE_URL as DASHBOARD_URL,
+                                   pool_dashboard_stats,
+                                   render_browser_home_html)
+    BROWSER_DASHBOARD_AVAILABLE = True
+except ImportError:
+    DASHBOARD_URL = "https://garebear99.github.io/Gatorrent/"
+    BROWSER_DASHBOARD_AVAILABLE = False
+    print("⚠️ Browser dashboard not available")
+
 try:
     from dino_croc_economics import DinoEconomicsEngine
     ECONOMICS_AVAILABLE = True
@@ -108,6 +174,19 @@ except ImportError:
     POBW_CONSENSUS_AVAILABLE = False
     print("⚠️ POBW consensus integration not available")
 
+# In-app tutorial — Phase 1, Cloudworks-style onboarding (written tutorial
+# + guided action tour + first-load coach mark). See gatorrent_tutorial.py.
+try:
+    from gatorrent_tutorial import (
+        open_tutorial_dialog as _tutorial_open_dialog,
+        start_action_tour as _tutorial_start_tour,
+        show_coach_mark as _tutorial_show_coach_mark,
+    )
+    TUTORIAL_AVAILABLE = True
+except ImportError:
+    TUTORIAL_AVAILABLE = False
+    print("⚠️ Tutorial module not available")
+
 # Startup dependency checker
 def check_and_install_dependencies():
     """Check for required dependencies and install missing ones"""
@@ -116,7 +195,7 @@ def check_and_install_dependencies():
 
     # Required dependencies
     required_packages = {
-        'libtorrent': 'python-libtorrent',
+        'libtorrent': 'libtorrent',
         'vlc': 'python-vlc',
         'PyQt5': 'PyQt5',
         'requests': 'requests'
@@ -199,24 +278,7 @@ def check_and_install_dependencies():
         for package, pip_name in missing_deps:
             print(f"  - {package}: pip install {pip_name}")
 
-        print("\n📦 Installing required dependencies...")
-        install_packages = [pip_name for package, pip_name in missing_deps]
-
-        try:
-            print(f"Running: pip install {' '.join(install_packages)}")
-            result = subprocess.run([sys.executable, '-m', 'pip', 'install'] + install_packages,
-                                   capture_output=True, text=True, timeout=300)
-
-            if result.returncode == 0:
-                print("✅ Successfully installed required dependencies!")
-            else:
-                print(f"❌ Installation failed: {result.stderr}")
-                print("\n⚠️  Some required dependencies failed to install. The app may not work properly.")
-
-        except subprocess.TimeoutExpired:
-            print("❌ Installation timed out. Please install manually.")
-        except Exception as e:
-            print(f"❌ Installation error: {e}")
+        print("\nInstall them manually; Gatorrent will not pip-install or use the network at startup.")
 
     # Handle optional dependencies - just log them, don't prompt
     # The splash screen will handle optional dependency installation
@@ -236,7 +298,7 @@ if __name__ == "__main__":
     deps_ok = check_and_install_dependencies()
     if not deps_ok:
         print("\n⚠️  Critical dependencies missing. Please install them and restart.")
-        input("Press Enter to continue anyway (may cause errors)...")
+        print("Continuing without console prompt.")
 
 # Now import the dependencies
 try:
@@ -265,12 +327,7 @@ try:
     WEBENGINE_AVAILABLE = True
     print("✅ PyQtWebEngine modules found - integrated browser enabled")
 
-    # Set environment variables for better macOS compatibility
-    import platform
-    if platform.system() == 'Darwin':
-        os.environ['QTWEBENGINE_DISABLE_SANDBOX'] = '1'
-        os.environ['QTWEBENGINE_CHROMIUM_FLAGS'] = '--no-sandbox --disable-dev-shm-usage'
-        print("ℹ️  Applied macOS WebEngine compatibility settings")
+    # Chromium flags are set at the top of this file, before Qt imports.
 
 except ImportError as e:
     WEBENGINE_AVAILABLE = False
@@ -317,8 +374,9 @@ def get_logo_base64():
 
     # Try to load and convert logo files
     logo_paths = [
-        os.path.join(os.path.dirname(__file__), 'Art', 'gatorrent_icon.ico'),
-        os.path.join(os.path.dirname(__file__), 'Art', 'GaTorrent.png')
+        os.path.join(os.path.dirname(__file__), 'Art', 'icon_512.png'),
+        os.path.join(os.path.dirname(__file__), 'Art', 'GaTorrent.png'),
+        os.path.join(os.path.dirname(__file__), 'Art', 'gatorrent_icon.ico')
     ]
 
     for logo_path in logo_paths:
@@ -404,7 +462,7 @@ def ensure_dirs():
     for coin in ["BTC","ETH","TRX","RVN","ATOM"]:
         txt = os.path.join(DONATIONS_DIR, f"{coin}.txt")
         if not os.path.exists(txt):
-            with open(txt, "w") as f: f.write(f"YOUR_{coin}_WALLET_ADDRESS_HERE")
+            with open(txt, "w") as f: f.write("")  # no address configured; never invent one
 
     # Initialize media list file if it doesn't exist
     initialize_media_list()
@@ -437,14 +495,20 @@ def load_config():
     ensure_dirs()
     if not os.path.exists(CONFIG_FILE):
         cfg = {
-            "favorites": [], "downloads": [], "trash": [], "first_run": True,
+            "favorites": [], "downloads": [], "trash": [], "first_run": True, "coach_mark_done": False,
             "run_at_startup": True, "notifications_default": True,
-            "theme":"dark", "paypal_link":"YOUR_PAYPAL_LINK_HERE",
+            "theme":"dark", "paypal_link":"",
             "trash_all_copies": False, "download_path": DEFAULT_DOWNLOADS,
-            "seeding_default": True, "sound_notifications": True
+            "seeding_default": True, "sound_notifications": True,
+            "updater": {"check_on_startup": True, "prompt_mode": "ask",
+                        "skipped_version": "", "last_check_at": "",
+                        "last_check_status": "", "last_seen_version": ""},
+            "authorizations": {}
         }
         save_config(cfg); return cfg
     try:
+        if os.path.getsize(CONFIG_FILE) > 16 * 1024 * 1024:
+            raise ValueError("config too large")
         with open(CONFIG_FILE,"r") as f:
             cfg = json.load(f)
     except (json.JSONDecodeError, ValueError, OSError) as e:
@@ -457,11 +521,15 @@ def load_config():
         except OSError:
             log_event(f"[WARNING] Corrupt config could not be moved aside ({e})")
         cfg = {
-            "favorites": [], "downloads": [], "trash": [], "first_run": True,
+            "favorites": [], "downloads": [], "trash": [], "first_run": True, "coach_mark_done": False,
             "run_at_startup": True, "notifications_default": True,
-            "theme":"dark", "paypal_link":"YOUR_PAYPAL_LINK_HERE",
+            "theme":"dark", "paypal_link":"",
             "trash_all_copies": False, "download_path": DEFAULT_DOWNLOADS,
-            "seeding_default": True, "sound_notifications": True
+            "seeding_default": True, "sound_notifications": True,
+            "updater": {"check_on_startup": True, "prompt_mode": "ask",
+                        "skipped_version": "", "last_check_at": "",
+                        "last_check_status": "", "last_seen_version": ""},
+            "authorizations": {}
         }
         save_config(cfg); return cfg
     if not isinstance(cfg, dict):
@@ -470,6 +538,21 @@ def load_config():
     # Ensure trash key exists for backwards compatibility
     if "trash" not in cfg:
         cfg["trash"] = []
+    # Tutorial coach mark (Phase 1): show-once flag for configs written
+    # before the tutorial existed.
+    if "coach_mark_done" not in cfg:
+        cfg["coach_mark_done"] = False
+    # Updater settings + authorization ledger (older configs predate
+    # them): normalise in place so Settings always shows real values.
+    if UPDATER_AVAILABLE:
+        _updater.updater_settings(cfg)
+    if not isinstance(cfg.get("authorizations"), dict):
+        cfg["authorizations"] = {}
+    for _k, _cap in (("downloads", 99), ("trash", 500), ("favorites", 500)):
+        if not isinstance(cfg.get(_k), list):
+            cfg[_k] = []
+        else:
+            cfg[_k] = cfg[_k][:_cap]
     return cfg
 
 def save_config(cfg):
@@ -484,6 +567,10 @@ def save_config(cfg):
     os.replace(tmp, CONFIG_FILE)
 
 LOG_FILE, log_listeners = None, []
+_log_handle = None
+_log_handle_path = None
+_log_write_lock = threading.Lock()
+_ytdlp_version_cache = None
 # Loader-lockup fix: size cap for the in-session log. refresh_logs used
 # to re-read an unbounded session log every 2 s (3M lines = 97% of the UI
 # thread), and rotate_logs only ran at startup. The log is now rotated
@@ -494,12 +581,28 @@ _log_rotate_last_check = 0.0
 _log_rotate_lock = threading.Lock()
 
 def log_event(line):
-    global LOG_FILE, _log_rotate_last_check
+    global LOG_FILE, _log_rotate_last_check, _log_handle, _log_handle_path
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
     msg = f"[{ts}] {line}"
     if LOG_FILE:
-        try: open(LOG_FILE,"a").write(msg+"\n")
-        except: pass
+        # Perf: one persistent append handle (flushed per line, so the
+        # on-disk log is just as current) instead of open/write/close
+        # per call -- measured 32.5 us vs 3.3 us per call headless, and
+        # log_event is called from every timer/worker path. The lock
+        # also stops interleaved half-lines from concurrent threads.
+        try:
+            with _log_write_lock:
+                if _log_handle is None or _log_handle_path != LOG_FILE:
+                    if _log_handle is not None:
+                        try: _log_handle.close()
+                        except Exception: pass
+                    _log_handle = open(LOG_FILE, "a", encoding="utf-8")
+                    _log_handle_path = LOG_FILE
+                _log_handle.write(msg + "\n")
+                _log_handle.flush()
+        except Exception:
+            _log_handle = None
+            _log_handle_path = None
     for cb in list(log_listeners):
         try: cb(msg)
         except: pass
@@ -514,6 +617,12 @@ def log_event(line):
             if os.path.getsize(LOG_FILE) > LOG_ROTATE_MAX_BYTES:
                 with _log_rotate_lock:
                     if os.path.getsize(LOG_FILE) > LOG_ROTATE_MAX_BYTES:
+                        with _log_write_lock:
+                            if _log_handle is not None:
+                                try: _log_handle.close()
+                                except Exception: pass
+                            _log_handle = None
+                            _log_handle_path = None
                         LOG_FILE = rotate_logs()
     except OSError:
         pass
@@ -588,11 +697,33 @@ def enqueue_egging_command(app_instance, fn, *args, **kwargs):
     return True
 
 
+def bounded_dir_size(path, max_files=100000):
+    """Total bytes under path, bounded: no symlink chasing, at most
+    max_files files counted. A hostile/huge tree cannot hang a
+    completion handler or selection-stats refresh."""
+    total = 0
+    seen = 0
+    for root, dirs, files in os.walk(path):
+        dirs[:] = [d for d in dirs
+                   if not os.path.islink(os.path.join(root, d))]
+        for name in files:
+            seen += 1
+            if seen > max_files:
+                return total
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                continue
+    return total
+
+
 def notify(title,message,enabled=True):
     log_event(f"[NOTIFY] {title} - {message}")
     if enabled and plyer_notification:
-        try: plyer_notification.notify(title=title,message=message,timeout=6)
-        except: pass
+        try:
+            plyer_notification.notify(title=title, message=message, timeout=6)
+        except Exception as e:
+            log_event(f"[NOTIFY] plyer notification failed: {e}")
 
 # ------------ Custom Browser with Context Menu ------------
 
@@ -662,14 +793,29 @@ def _run_ytdlp_dump_json(url, extra_args=None, timeout=30):
     cmd = ["yt-dlp", "--dump-json", "--no-download"]
     if extra_args:
         cmd.extend(extra_args)
-    cmd.append(url)
+    cmd.extend(["--", url])  # URL is data, never yt-dlp options
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        # Bounded capture: hostile/huge playlist JSON cannot grow RAM
+        # without limit (16 MB cap, killed past it).
+        import tempfile as _tf
+        with _tf.TemporaryFile() as _out, _tf.TemporaryFile() as _err:
+            proc = subprocess.Popen(cmd, stdout=_out, stderr=_err)
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill(); proc.wait()
+                log_event("[ERROR] yt-dlp --dump-json timed out")
+                return None
+            if _out.tell() > 16 * 1024 * 1024:
+                log_event("[ERROR] yt-dlp --dump-json output too large")
+                return None
+            _out.seek(0); _err.seek(0)
+            return subprocess.CompletedProcess(
+                cmd, proc.returncode,
+                _out.read().decode("utf-8", "replace"),
+                _err.read(65536).decode("utf-8", "replace"))
     except FileNotFoundError:
         log_event("[ERROR] yt-dlp not found")
-        return None
-    except subprocess.TimeoutExpired:
-        log_event("[ERROR] yt-dlp --dump-json timed out")
         return None
 
 
@@ -805,8 +951,17 @@ class CustomBrowserView(QtWidgets.QWidget):
     def urlChanged(self):
         return self.web_view.urlChanged
 
+    @property
+    def loadFinished(self):
+        return self.web_view.loadFinished
+
 # ------------ Video Player Window ------------
 class VideoPlayerWindow(QtWidgets.QMainWindow):
+    # Remote ad-config refresh reports back on the GUI thread; the
+    # fetch itself runs off-thread and can never block or blank the
+    # ad window (house fallback shows throughout).
+    ad_config_ready = QtCore.pyqtSignal(object)
+
     def __init__(self, parent, files_list, download_item):
         super().__init__(parent)
         self.parent_app = parent
@@ -825,10 +980,15 @@ class VideoPlayerWindow(QtWidgets.QMainWindow):
         self.last_autoplay_file = None  # Track file for autoplay to prevent multiple triggers
         self.playback_positions = {}  # Store playback positions for each file in this session
         self.dont_ask_resume = False  # Session flag for "don't ask again" about resuming
+        self._player_closed = False
+        self._load_generation = 0
+        self.slider_pressed = False
+        self._updating_slider = False
+        self._current_media = None
 
         # Fullscreen auto-hide controls
         self.controls_visible = True
-        self.controls_hide_timer = QtCore.QTimer()
+        self.controls_hide_timer = QtCore.QTimer(self)
         self.controls_hide_timer.timeout.connect(self.hide_controls)
         self.controls_hide_timer.setSingleShot(True)
 
@@ -861,10 +1021,12 @@ class VideoPlayerWindow(QtWidgets.QMainWindow):
         player_type = "Audio Player" if self.is_audio_mode else "Video Player"
         self.setWindowTitle(f"{player_type} - {self.download_item.download.get('name', 'Unnamed')}")
 
-        # Set window icon
-        icon_path = os.path.join(os.path.dirname(__file__), "Art", "gatorrent_icon.ico")
-        if os.path.exists(icon_path):
-            self.setWindowIcon(QtGui.QIcon(icon_path))
+        # Set window icon (PNG set; ICO plugin is absent on macOS)
+        try:
+            from app_icon import apply_app_icon
+            apply_app_icon(window=self)
+        except Exception:
+            pass
 
         # Set window size based on mode
         if self.is_audio_mode:
@@ -947,8 +1109,13 @@ class VideoPlayerWindow(QtWidgets.QMainWindow):
         self.progress_slider.setMinimum(0)
         self.progress_slider.setMaximum(1000)
         self.progress_slider.setValue(0)
+        self.progress_slider.setSingleStep(10)   # 1% per arrow key
+        self.progress_slider.setPageStep(50)     # 5% per PageUp/PageDown
         self.progress_slider.sliderPressed.connect(self.on_slider_pressed)
+        self.progress_slider.sliderMoved.connect(self.on_slider_moved)
         self.progress_slider.sliderReleased.connect(self.on_slider_released)
+        self.progress_slider.valueChanged.connect(self.on_slider_value_changed)
+        self.progress_slider.installEventFilter(self)
         controls_container_layout.addWidget(self.progress_slider)
 
         # Time labels
@@ -1063,7 +1230,7 @@ class VideoPlayerWindow(QtWidgets.QMainWindow):
         main_layout.addWidget(self.banner_ad_widget)
 
         # Initialize update timer first
-        self.update_timer = QtCore.QTimer()
+        self.update_timer = QtCore.QTimer(self)
         self.update_timer.timeout.connect(self.update_ui)
 
         # Initialize VLC
@@ -1106,22 +1273,26 @@ class VideoPlayerWindow(QtWidgets.QMainWindow):
         # Start update timer now that VLC is successfully initialized
         self.update_timer.start(1000)  # Update every second
 
-        # Initialize advertisement system (demo)
+        # Initialize the single portal-managed ad window
         self.start_ad_demo()
 
-        # Initialize premium system first
-        if PREMIUM_SYSTEM_AVAILABLE:
+        # Reuse the app's subsystems: a second PremiumSystem /
+        # DownloadSpeedManager / NodeConnectSystem per player window
+        # duplicated their state, timers, and config writes. Only
+        # create fresh ones when there is no parent app (tests).
+        _parent = self.parent_app
+        self.premium_system = getattr(_parent, 'premium_system', None)
+        self.speed_manager = getattr(_parent, 'speed_manager', None)
+        self.node_system = getattr(_parent, 'node_system', None)
+        if self.premium_system is None and PREMIUM_SYSTEM_AVAILABLE:
             try:
                 self.premium_system = PremiumSystem()
                 log_event(f"[PREMIUM] Premium system initialized - Active tier: {self.premium_system.active_tier}")
             except Exception as e:
                 log_event(f"[ERROR] Premium system initialization failed: {e}")
                 self.premium_system = None
-        else:
-            self.premium_system = None
 
-        # Initialize download speed manager with premium integration
-        if SPEED_MANAGER_AVAILABLE:
+        if self.speed_manager is None and SPEED_MANAGER_AVAILABLE:
             try:
                 self.speed_manager = DownloadSpeedManager()
                 # Integrate premium boosts if both systems available
@@ -1131,30 +1302,34 @@ class VideoPlayerWindow(QtWidgets.QMainWindow):
             except Exception as e:
                 log_event(f"[ERROR] Speed manager initialization failed: {e}")
                 self.speed_manager = None
-        else:
-            self.speed_manager = None
 
-        # Initialize Node Connect system
-        if NODE_CONNECT_AVAILABLE:
+        if self.node_system is None and NODE_CONNECT_AVAILABLE:
             try:
                 self.node_system = NodeConnectSystem()
                 log_event(f"[NODE] Node Connect system initialized")
             except Exception as e:
                 log_event(f"[ERROR] Node Connect system initialization failed: {e}")
                 self.node_system = None
-        else:
-            self.node_system = None
 
-        # Initialize bandwidth contribution system
-        if BandwidthContributionSystem:
+        # Bandwidth contribution: one per app, shared with the
+        # torrent hooks. The player that creates it registers it on
+        # the app; later players reuse it and closeEvent must not
+        # stop a shared system other windows/torrents still use.
+        self.bandwidth_system = getattr(_parent, 'bandwidth_system', None)
+        self._owns_bandwidth_system = False
+        if self.bandwidth_system is None and BandwidthContributionSystem:
             self.bandwidth_system = BandwidthContributionSystem()
+            self._owns_bandwidth_system = True
+            if _parent is not None:
+                try:
+                    _parent.bandwidth_system = self.bandwidth_system
+                except Exception:
+                    pass
             self.bandwidth_system.contribution_status.connect(self.on_bandwidth_status_changed)
             self.bandwidth_system.bandwidth_measured.connect(self.on_bandwidth_measured)
             # Start after a short delay to not interfere with startup
-            QtCore.QTimer.singleShot(15000, self.bandwidth_system.start_bandwidth_monitoring)
+            QtCore.QTimer.singleShot(15000, lambda: (not self._player_closed) and self.bandwidth_system and self.bandwidth_system.start_bandwidth_monitoring())
             log_event("[BANDWIDTH] Bandwidth contribution system initialized")
-        else:
-            self.bandwidth_system = None
 
         # Hook for Gatorrent integration
         self.setup_torrent_bandwidth_hooks()
@@ -1204,14 +1379,18 @@ class VideoPlayerWindow(QtWidgets.QMainWindow):
 
     def load_file(self, index):
         """Load and start playing a file with smart mode switching"""
+        if getattr(self, '_player_closed', False):
+            return
         if index < 0 or index >= len(self.files_list):
             return
+        self._load_generation += 1
+        _gen = self._load_generation
 
         # Save current playback position before switching files
         if hasattr(self, 'current_file_index') and self.vlc_player:
             try:
                 current_position = self.vlc_player.get_position()
-                if current_position > 0.01:  # Only save if we've progressed past the start
+                if 0.01 < current_position < 0.95 and index != self.current_file_index:
                     old_file_path = self.files_list[self.current_file_index][1]
                     self.playback_positions[old_file_path] = current_position
                     log_event(f"[VIDEO] Saved position {current_position:.2f} for {os.path.basename(old_file_path)}")
@@ -1255,7 +1434,9 @@ class VideoPlayerWindow(QtWidgets.QMainWindow):
             # Update mini player dropdown selection
             if hasattr(self, 'mini_file_dropdown') and hasattr(self, 'files_list'):
                 if 0 <= self.current_file_index < len(self.files_list):
+                    self.mini_file_dropdown.blockSignals(True)
                     self.mini_file_dropdown.setCurrentIndex(self.current_file_index)
+                    self.mini_file_dropdown.blockSignals(False)
 
         # Update audio display if in audio mode
         if self.is_audio_mode and hasattr(self, 'audio_display'):
@@ -1276,10 +1457,30 @@ class VideoPlayerWindow(QtWidgets.QMainWindow):
         if not self.vlc_player:
             return
 
+        if '://' not in file_path and not os.path.exists(file_path):
+            self.is_playing = False
+            self.update_play_pause_buttons()
+            log_event(f"[ERROR] File not found: {file_path}")
+            QtWidgets.QMessageBox.warning(self, "Playback Error", f"File not found:\n{file_path}")
+            return
         try:
-            # Create media
+            # Create media (release the previous media object; set_media
+            # retains its own reference)
             media = self.vlc_instance.media_new(file_path)
             self.vlc_player.set_media(media)
+            if self._current_media is not None:
+                try:
+                    self._current_media.release()
+                except Exception:
+                    pass
+            self._current_media = media
+            self._updating_slider = True
+            self.progress_slider.setValue(0)
+            self._updating_slider = False
+            self.current_time_label.setText("00:00")
+            self.total_time_label.setText("00:00")
+            self.last_autoplay_file = None
+            self._update_nav_buttons()
 
             # Load but don't auto-play
             # User can click play button to start
@@ -1295,7 +1496,7 @@ class VideoPlayerWindow(QtWidgets.QMainWindow):
             if file_path in self.playback_positions:
                 saved_position = self.playback_positions[file_path]
                 # Delay position restoration to ensure media is loaded
-                QtCore.QTimer.singleShot(200, lambda: self._prompt_resume_position(saved_position, display_name, file_path))
+                QtCore.QTimer.singleShot(200, lambda g=_gen: (g == self._load_generation and not self._player_closed) and self._prompt_resume_position(saved_position, display_name, file_path))
 
         except Exception as e:
             log_event(f"[ERROR] Failed to load file {file_path}: {e}")
@@ -1499,6 +1700,14 @@ class VideoPlayerWindow(QtWidgets.QMainWindow):
         if not self.vlc_player:
             return
 
+        _state = None
+        try:
+            _state = self.vlc_player.get_state()
+        except Exception:
+            pass
+        # 6=Ended 7=Error 5=Stopped (python-vlc State enum values)
+        if _state in (5, 6, 7):
+            self.is_playing = False
         if self.is_playing:
             self.vlc_player.pause()
             self.is_playing = False
@@ -1511,7 +1720,17 @@ class VideoPlayerWindow(QtWidgets.QMainWindow):
                     base_text = current_text.split("\n\n")[1]
                     self.audio_display.setText(f"🎵\n\n{base_text}\n\nPaused")
         else:
-            self.vlc_player.play()
+            if _state in (5, 6, 7):
+                try:
+                    self.vlc_player.set_position(0)
+                except Exception:
+                    pass
+            if self.vlc_player.play() == -1:
+                self.is_playing = False
+                self.update_play_pause_buttons()
+                log_event("[ERROR] VLC refused to start playback")
+                QtWidgets.QMessageBox.warning(self, "Playback Error", "VLC could not start playback of this file.")
+                return
             self.is_playing = True
             self.update_play_pause_buttons()
             log_event("[VIDEO] Playback started")
@@ -1566,43 +1785,95 @@ class VideoPlayerWindow(QtWidgets.QMainWindow):
         if self.vlc_player:
             self.vlc_player.stop()
             self.is_playing = False
+            self.last_autoplay_file = None
             self.update_play_pause_buttons()
             self.progress_slider.setValue(0)
             self.current_time_label.setText("00:00")
 
+    def _update_nav_buttons(self):
+        """Enable/disable Previous/Next (main + mini) for playlist ends."""
+        try:
+            loop = bool(getattr(self, 'autoplay_chk', None) and self.autoplay_chk.isChecked())
+            has_prev = self.current_file_index > 0 or bool(self.files_list)
+            has_next = self.current_file_index < len(self.files_list) - 1 or (loop and len(self.files_list) > 1)
+            for name, enabled in (('prev_btn', has_prev), ('mini_prev_btn', has_prev),
+                                  ('next_btn', has_next), ('mini_next_btn', has_next)):
+                btn = getattr(self, name, None)
+                if btn is not None:
+                    btn.setEnabled(bool(enabled))
+        except Exception:
+            pass
+
+    def _play_after_load(self, generation):
+        """Start playback after a navigation load, unless superseded/closed."""
+        try:
+            if (generation == self._load_generation and not self._player_closed
+                    and self.vlc_player and not self.is_playing):
+                if self.vlc_player.play() != -1:
+                    self.is_playing = True
+                    self.update_play_pause_buttons()
+        except Exception as e:
+            log_event(f"[ERROR] Error starting playback after load: {e}")
+
     def previous_file(self):
-        """Play previous file"""
-        if self.current_file_index > 0:
-            self.load_file(self.current_file_index - 1)
+        """Previous file; restart current if >3s in or already first."""
+        if not self.files_list:
+            return
+        was_playing = self.is_playing
+        position = 0
+        try:
+            if self.vlc_player:
+                position = self.vlc_player.get_position()
+        except Exception:
+            pass
+        if self.current_file_index == 0 or position > 0.02:
+            # Restart current file (standard player behaviour)
+            if self.vlc_player:
+                try:
+                    self.vlc_player.set_position(0)
+                except Exception:
+                    pass
+            self._updating_slider = True
+            self.progress_slider.setValue(0)
+            self._updating_slider = False
+            self.current_time_label.setText("00:00")
+            return
+        self.load_file(self.current_file_index - 1)
+        if was_playing or (hasattr(self, 'autoplay_chk') and self.autoplay_chk.isChecked()):
+            gen = self._load_generation
+            QtCore.QTimer.singleShot(300, lambda: self._play_after_load(gen))
 
     def next_file(self):
-        """Play next file - automatically moves to next subdirectory when current one finishes"""
+        """Next file; wraps to first when loop (∞) is on."""
+        if not self.files_list:
+            return
+        was_playing = self.is_playing
         if self.current_file_index < len(self.files_list) - 1:
-            # Get current and next file info
             current_file_path = self.files_list[self.current_file_index][1]
             next_file_path = self.files_list[self.current_file_index + 1][1]
-
-            # Get directories
             current_dir = os.path.dirname(current_file_path)
             next_dir = os.path.dirname(next_file_path)
-
-            # Log directory transition if moving to a new subdirectory
             if current_dir != next_dir:
                 current_rel = os.path.relpath(current_dir, os.path.dirname(os.path.dirname(current_file_path)))
                 next_rel = os.path.relpath(next_dir, os.path.dirname(os.path.dirname(next_file_path)))
                 log_event(f"[VIDEO] Moving from '{current_rel}' to '{next_rel}'")
-                self.parent_app.status(f"Next: {next_rel}", "blue")
-
+                if getattr(self, 'parent_app', None) is not None and hasattr(self.parent_app, 'status'):
+                    self.parent_app.status(f"Next: {next_rel}", "blue")
             self.load_file(self.current_file_index + 1)
-            # Auto-start playback if autoplay is enabled
-            if hasattr(self, 'autoplay_chk') and self.autoplay_chk.isChecked():
-                QtCore.QTimer.singleShot(300, self._start_manual_next_playback)
+        elif hasattr(self, 'autoplay_chk') and self.autoplay_chk.isChecked() and len(self.files_list) > 1:
+            self.load_file(0)
+        else:
+            return
+        if was_playing or (hasattr(self, 'autoplay_chk') and self.autoplay_chk.isChecked()):
+            gen = self._load_generation
+            QtCore.QTimer.singleShot(300, lambda: self._play_after_load(gen))
 
     def _start_manual_next_playback(self):
         """Start playback after manually pressing next with autoplay enabled"""
         try:
-            if self.vlc_player and not self.is_playing:
-                self.vlc_player.play()
+            if self.vlc_player and not self.is_playing and not self._player_closed:
+                if self.vlc_player.play() == -1:
+                    return
                 self.is_playing = True
                 self.update_play_pause_buttons()
                 log_event(f"[NEXT] Auto-started playback of next file (autoplay enabled)")
@@ -2083,7 +2354,11 @@ class VideoPlayerWindow(QtWidgets.QMainWindow):
         if item:
             original_index = item.data(QtCore.Qt.UserRole)
             if original_index is not None:
+                _was_playing = self.is_playing
                 self.load_file(original_index)
+                if _was_playing:
+                    _gen = self._load_generation
+                    QtCore.QTimer.singleShot(300, lambda: self._play_after_load(_gen))
                 # Hide search after selection
                 if hasattr(self, 'search_widget') and self.search_widget.isVisible():
                     self.search_widget.hide()
@@ -2845,7 +3120,7 @@ class VideoPlayerWindow(QtWidgets.QMainWindow):
 
                 # If we were playing, start the new file
                 if was_playing:
-                    QtCore.QTimer.singleShot(500, lambda: self.toggle_play_pause())
+                    QtCore.QTimer.singleShot(500, lambda g=self._load_generation: self._play_after_load(g))
                     log_event(f"[MINI] Auto-started playback for new file")
 
             # Auto-hide dropdown after selection
@@ -2854,125 +3129,6 @@ class VideoPlayerWindow(QtWidgets.QMainWindow):
                 self.mini_player_window.setFixedSize(350, 80)
                 self.mini_file_btn.setText("📁")
                 self.mini_file_btn.setChecked(False)
-
-    def rebuild_main_ui(self, central_widget):
-        """Rebuild the main UI components"""
-        main_layout = QtWidgets.QVBoxLayout(central_widget)
-        main_layout.setContentsMargins(5, 5, 5, 5)
-
-        # File selection header
-        header_layout = QtWidgets.QHBoxLayout()
-
-        # File selector dropdown
-        self.file_selector = QtWidgets.QComboBox()
-        for display_name, _ in self.files_list:
-            self.file_selector.addItem(display_name)
-        self.file_selector.setCurrentIndex(self.current_file_index)
-        self.file_selector.currentIndexChanged.connect(self.on_file_selected)
-        header_layout.addWidget(QtWidgets.QLabel("File:"))
-        header_layout.addWidget(self.file_selector, 1)
-
-        main_layout.addLayout(header_layout)
-
-        # Video/Audio display area
-        if self.is_audio_mode:
-            # Audio mode: Show album art placeholder or audio visualization
-            self.audio_display = QtWidgets.QLabel()
-            self.audio_display.setStyleSheet(
-                "background-color: #2b2b2b; "
-                "border: 1px solid #555; "
-                "border-radius: 8px; "
-                "color: #888;"
-            )
-            self.audio_display.setAlignment(QtCore.Qt.AlignCenter)
-            self.audio_display.setText("🎵\n\nAudio Player\n\nClick Play to start")
-            self.audio_display.setMinimumHeight(120)
-            self.audio_display.setMaximumHeight(120)
-            main_layout.addWidget(self.audio_display)
-        else:
-            # Video mode: Show video frame
-            self.video_frame = QtWidgets.QFrame()
-            self.video_frame.setStyleSheet("background-color: black;")
-            self.video_frame.setMinimumHeight(400)
-            main_layout.addWidget(self.video_frame, 1)
-
-        # Progress bar
-        self.progress_slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
-        self.progress_slider.setMinimum(0)
-        self.progress_slider.setMaximum(1000)
-        self.progress_slider.setValue(0)
-        self.progress_slider.sliderPressed.connect(self.on_slider_pressed)
-        self.progress_slider.sliderReleased.connect(self.on_slider_released)
-        main_layout.addWidget(self.progress_slider)
-
-        # Time labels
-        time_layout = QtWidgets.QHBoxLayout()
-        self.current_time_label = QtWidgets.QLabel("00:00")
-        time_layout.addWidget(self.current_time_label)
-        time_layout.addStretch()
-        self.total_time_label = QtWidgets.QLabel("00:00")
-        time_layout.addWidget(self.total_time_label)
-        main_layout.addLayout(time_layout)
-
-        # Control buttons
-        controls_layout = QtWidgets.QHBoxLayout()
-
-        self.prev_btn = QtWidgets.QPushButton("⏮ Previous")
-        self.prev_btn.setToolTip("Play previous file")
-        self.prev_btn.clicked.connect(self.previous_file)
-        controls_layout.addWidget(self.prev_btn)
-
-        self.play_pause_btn = QtWidgets.QPushButton("▶ Play" if not self.is_playing else "⏸ Pause")
-        self.play_pause_btn.setToolTip("Play/pause media")
-        self.play_pause_btn.clicked.connect(self.toggle_play_pause)
-        controls_layout.addWidget(self.play_pause_btn)
-
-        self.stop_btn = QtWidgets.QPushButton("⏹ Stop")
-        self.stop_btn.setToolTip("Stop playback")
-        self.stop_btn.clicked.connect(self.stop_playback)
-        controls_layout.addWidget(self.stop_btn)
-
-        self.next_btn = QtWidgets.QPushButton("⏭ Next")
-        self.next_btn.setToolTip("Play next file")
-        self.next_btn.clicked.connect(self.next_file)
-        controls_layout.addWidget(self.next_btn)
-
-        # Add some spacing
-        controls_layout.addWidget(QtWidgets.QLabel("  "))
-
-        # Window control buttons (video mode gets mini-player, audio mode already compact)
-        if not self.is_audio_mode:
-            self.mini_player_btn = QtWidgets.QPushButton("🎧 Mini")
-            self.mini_player_btn.setToolTip("Switch to mini player mode")
-            self.mini_player_btn.clicked.connect(self.toggle_mini_player)
-            controls_layout.addWidget(self.mini_player_btn)
-
-            # Dynamic button - fullscreen when normal, enlarge when minimized
-            self.fullscreen_enlarge_btn = QtWidgets.QPushButton("🖥 Fullscreen")
-            self.fullscreen_enlarge_btn.setToolTip("Toggle fullscreen mode")
-            self.fullscreen_enlarge_btn.clicked.connect(self.handle_fullscreen_enlarge)
-            controls_layout.addWidget(self.fullscreen_enlarge_btn)
-
-        # Volume control
-        controls_layout.addWidget(QtWidgets.QLabel("Volume:"))
-        self.volume_slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
-        self.volume_slider.setMinimum(0)
-        self.volume_slider.setMaximum(100)
-        self.volume_slider.setValue(70)
-        self.volume_slider.setMaximumWidth(100)
-        self.volume_slider.valueChanged.connect(self.on_volume_changed)
-        controls_layout.addWidget(self.volume_slider)
-
-        main_layout.addLayout(controls_layout)
-
-        # Reconnect VLC to the new video frame if needed
-        if not self.is_audio_mode and self.vlc_player and hasattr(self, 'video_frame'):
-            if sys.platform.startswith('linux'):
-                self.vlc_player.set_xwindow(int(self.video_frame.winId()))
-            elif sys.platform == "darwin":
-                self.vlc_player.set_nsobject(int(self.video_frame.winId()))
-            elif sys.platform == "win32":
-                self.vlc_player.set_hwnd(int(self.video_frame.winId()))
 
     def update_mini_title(self):
         """Update the mini player title and start scrolling if needed"""
@@ -3002,7 +3158,7 @@ class VideoPlayerWindow(QtWidgets.QMainWindow):
         self.title_scroll_position = 0
 
         if not self.title_scroll_timer:
-            self.title_scroll_timer = QtCore.QTimer()
+            self.title_scroll_timer = QtCore.QTimer(self)
             self.title_scroll_timer.timeout.connect(self.scroll_title)
 
         self.title_scroll_timer.start(200)  # Update every 200ms
@@ -3010,6 +3166,16 @@ class VideoPlayerWindow(QtWidgets.QMainWindow):
     def scroll_title(self):
         """Scroll the title text"""
         if not hasattr(self, 'mini_title') or not hasattr(self, 'full_title'):
+            return
+        # Perf: nothing to scroll when the title fits, and no repaint
+        # work while the mini title is not on screen (was 5 setText/s
+        # forever in both cases).
+        if len(self.full_title) <= 40:
+            if self.mini_title.text() != self.full_title:
+                self.mini_title.setText(self.full_title)
+            self.title_scroll_timer.stop()
+            return
+        if not self.mini_title.isVisible():
             return
 
         title_length = len(self.full_title)
@@ -3045,6 +3211,8 @@ class VideoPlayerWindow(QtWidgets.QMainWindow):
             self.search_btn.hide()
         if hasattr(self, 'current_file_label'):
             self.current_file_label.hide()
+        if hasattr(self, 'banner_ad_widget'):
+            self.banner_ad_widget.hide()
 
         # Hide cursor
         self.setCursor(QtCore.Qt.BlankCursor)
@@ -3070,6 +3238,8 @@ class VideoPlayerWindow(QtWidgets.QMainWindow):
             self.search_btn.show()
         if hasattr(self, 'current_file_label'):
             self.current_file_label.show()
+        if hasattr(self, 'banner_ad_widget'):
+            self.banner_ad_widget.show()
 
         # Show cursor
         self.setCursor(QtCore.Qt.ArrowCursor)
@@ -3221,24 +3391,71 @@ class VideoPlayerWindow(QtWidgets.QMainWindow):
             self.fullscreen_enlarge_btn.setToolTip("Enter fullscreen mode")
 
     def keyPressEvent(self, event):
-        """Handle keyboard shortcuts"""
-        if event.key() == QtCore.Qt.Key_Space:
+        """Handle keyboard shortcuts (never while typing in search)."""
+        focus = QtWidgets.QApplication.focusWidget()
+        if isinstance(focus, (QtWidgets.QLineEdit, QtWidgets.QComboBox)):
+            super().keyPressEvent(event)
+            return
+        key = event.key()
+        if key == QtCore.Qt.Key_Space and not isinstance(focus, QtWidgets.QPushButton):
             self.toggle_play_pause()
-        elif event.key() == QtCore.Qt.Key_Escape and self.is_fullscreen:
+        elif key == QtCore.Qt.Key_Escape and self.is_fullscreen:
             self.toggle_fullscreen()
-        elif event.key() == QtCore.Qt.Key_F11 and not self.is_audio_mode:
+        elif key in (QtCore.Qt.Key_F11, QtCore.Qt.Key_F) and not self.is_audio_mode:
             self.toggle_fullscreen()
-        elif event.key() == QtCore.Qt.Key_M and not self.is_audio_mode:
-            # M key for mini player toggle (video mode only)
+        elif key == QtCore.Qt.Key_M and not self.is_audio_mode:
             self.toggle_mini_player()
-        elif event.key() == QtCore.Qt.Key_Plus and not self.is_audio_mode:
-            # Plus key for enlarge (video mode only)
+        elif key in (QtCore.Qt.Key_Plus, QtCore.Qt.Key_Equal) and not self.is_audio_mode:
             self.enlarge_window()
-        elif event.key() == QtCore.Qt.Key_Equal and not self.is_audio_mode:
-            # Equals key (same as plus without shift) for enlarge
-            self.enlarge_window()
+        elif key == QtCore.Qt.Key_Left:
+            self._seek_relative(-0.02)
+        elif key == QtCore.Qt.Key_Right:
+            self._seek_relative(0.02)
+        elif key == QtCore.Qt.Key_Up:
+            self.volume_slider.setValue(min(120, self.volume_slider.value() + 5))
+        elif key == QtCore.Qt.Key_Down:
+            self.volume_slider.setValue(max(0, self.volume_slider.value() - 5))
         else:
             super().keyPressEvent(event)
+            return
+        event.accept()
+
+    def _seek_relative(self, delta):
+        if not self.vlc_player:
+            return
+        try:
+            pos = self.vlc_player.get_position()
+            if pos < 0:
+                return
+            self._seek_to(min(0.995, max(0.0, pos + delta)))
+        except Exception:
+            pass
+
+    def _seek_to(self, position):
+        position = min(0.995, max(0.0, position))
+        if self.vlc_player:
+            self.vlc_player.set_position(position)
+        self._updating_slider = True
+        self.progress_slider.setValue(int(position * 1000))
+        self._updating_slider = False
+        try:
+            total = self.vlc_player.get_length() if self.vlc_player else 0
+            if total > 0:
+                self.current_time_label.setText(self.format_time(int(position * total)))
+        except Exception:
+            pass
+
+    def eventFilter(self, obj, event):
+        # Click on the seek groove jumps to the clicked position
+        # (Qt default only pages by step). Look/layout unchanged.
+        if obj is getattr(self, 'progress_slider', None) and event.type() == QtCore.QEvent.MouseButtonPress:
+            slider = self.progress_slider
+            if slider.width() > 0:
+                ratio = min(1.0, max(0.0, event.pos().x() / slider.width()))
+                self._updating_slider = True
+                slider.setValue(int(ratio * 1000))
+                self._updating_slider = False
+        return super().eventFilter(obj, event)
 
     def changeEvent(self, event):
         """Handle window state changes"""
@@ -3265,6 +3482,7 @@ class VideoPlayerWindow(QtWidgets.QMainWindow):
                 except:
                     pass  # Connection may fail if mini player is being destroyed
 
+            self._update_nav_buttons()
             log_event(f"[VIDEO] Autoplay {'enabled' if checked else 'disabled'}")
         except Exception as e:
             log_event(f"[ERROR] Error in autoplay toggle sync: {e}")
@@ -3339,8 +3557,9 @@ class VideoPlayerWindow(QtWidgets.QMainWindow):
     def _start_autoplay_playback(self):
         """Start playback after autoplay switches to next file"""
         try:
-            if self.vlc_player and not self.is_playing:
-                self.vlc_player.play()
+            if self.vlc_player and not self.is_playing and not self._player_closed:
+                if self.vlc_player.play() == -1:
+                    return
                 self.is_playing = True
                 self.update_play_pause_buttons()
                 log_event(f"[AUTOPLAY] Started playback of next file")
@@ -3364,11 +3583,24 @@ class VideoPlayerWindow(QtWidgets.QMainWindow):
         if self.is_fullscreen:
             self.controls_hide_timer.stop()
 
+    def on_slider_moved(self, value):
+        # Preview the target time while dragging; seek happens on release.
+        try:
+            total = self.vlc_player.get_length() if self.vlc_player else 0
+            if total > 0:
+                self.current_time_label.setText(self.format_time(int(value / 1000.0 * total)))
+        except Exception:
+            pass
+
+    def on_slider_value_changed(self, value):
+        # Keyboard/groove changes (not drag, not programmatic update) seek now.
+        if self._updating_slider or self.slider_pressed:
+            return
+        self._seek_to(value / 1000.0)
+
     def on_slider_released(self):
         """Handle progress slider release"""
-        if self.vlc_player:
-            position = self.progress_slider.value() / 1000.0
-            self.vlc_player.set_position(position)
+        self._seek_to(self.progress_slider.value() / 1000.0)
         self.slider_pressed = False
 
         # Restart hide timer after seeking in fullscreen
@@ -3379,22 +3611,50 @@ class VideoPlayerWindow(QtWidgets.QMainWindow):
         """Update UI elements (progress, time) and check for autoplay"""
         if not self.vlc_player:
             return
+        if not self.isVisible() and not getattr(self, 'is_mini_player', False):
+            return  # hidden player: no per-second UI work
+
+        # Sync play state with VLC (ended/error/stopped desync fix)
+        try:
+            _state = self.vlc_player.get_state()
+        except Exception:
+            _state = None
+        if _state in (5, 6, 7) and self.is_playing:
+            if self.autoplay_chk.isChecked() and _state == 6:
+                self.check_for_autoplay()
+            if self.is_playing and _state in (5, 6, 7):
+                # check_for_autoplay may have loaded the next file
+                try:
+                    _state = self.vlc_player.get_state()
+                except Exception:
+                    _state = None
+            if _state in (5, 6, 7):
+                self.is_playing = False
+                self.update_play_pause_buttons()
 
         # Update progress slider
         if not getattr(self, 'slider_pressed', False):
             position = self.vlc_player.get_position()
             if position >= 0:
-                self.progress_slider.setValue(int(position * 1000))
+                value = int(position * 1000)
+                if self.progress_slider.value() != value:
+                    self._updating_slider = True
+                    self.progress_slider.setValue(value)
+                    self._updating_slider = False
 
         # Update time labels
         current_time_ms = self.vlc_player.get_time()
         total_time_ms = self.vlc_player.get_length()
 
         if current_time_ms >= 0:
-            self.current_time_label.setText(self.format_time(current_time_ms))
+            text = self.format_time(current_time_ms)
+            if self.current_time_label.text() != text:
+                self.current_time_label.setText(text)
 
         if total_time_ms > 0:
-            self.total_time_label.setText(self.format_time(total_time_ms))
+            text = self.format_time(total_time_ms)
+            if self.total_time_label.text() != text:
+                self.total_time_label.setText(text)
 
         # Check for autoplay (only when actively playing)
         if self.is_playing:
@@ -3405,8 +3665,11 @@ class VideoPlayerWindow(QtWidgets.QMainWindow):
         if ms < 0:
             return "00:00"
         seconds = ms // 1000
-        minutes = seconds // 60
+        hours = seconds // 3600
+        minutes = (seconds % 3600) // 60
         seconds = seconds % 60
+        if hours:
+            return f"{hours}:{minutes:02d}:{seconds:02d}"
         return f"{minutes:02d}:{seconds:02d}"
 
     def create_banner_ad_area(self):
@@ -3433,17 +3696,34 @@ class VideoPlayerWindow(QtWidgets.QMainWindow):
 
         # Ad placeholder/web view for actual ads
         self.ad_display = QtWidgets.QLabel()
+        self.ad_display.setObjectName("adDisplay")
         self.ad_display.setAlignment(QtCore.Qt.AlignCenter)
+        self.ad_display.setWordWrap(True)
+        # ID selector: the app theme's QWidget{color:white} otherwise
+        # wins on macOS and the house text renders white-on-white
+        # (found in the 2026-12-10 Mac local test).
         self.ad_display.setStyleSheet("""
-            QLabel {
+            QLabel#adDisplay {
                 background-color: #ffffff;
                 border: 1px solid #ccc;
                 border-radius: 3px;
-                padding: 10px;
-                color: #666;
+                padding: 2px;
+                color: #444444;
                 font-size: 12px;
+                font-weight: bold;
             }
         """)
+        # Native macOS rendering ignored the stylesheet colour in the
+        # live window (offscreen grab was fine); pin palette + font too.
+        _ad_palette = self.ad_display.palette()
+        for _role in (QtGui.QPalette.WindowText, QtGui.QPalette.Text,
+                      QtGui.QPalette.ButtonText):
+            _ad_palette.setColor(_role, QtGui.QColor("#444444"))
+        self.ad_display.setPalette(_ad_palette)
+        self.ad_display.setFont(QtGui.QFont("Helvetica", 12, QtGui.QFont.Bold))
+        # Native font metrics clipped the text vertically at the old
+        # 10px padding (2026-12-10 Mac test grab); guarantee room.
+        self.ad_display.setMinimumHeight(34)
         self.ad_display.setText("Advertisement")
         self.ad_content_layout.addWidget(self.ad_display, 1)
 
@@ -3502,11 +3782,50 @@ class VideoPlayerWindow(QtWidgets.QMainWindow):
         self.banner_animation = QtCore.QPropertyAnimation(self.banner_ad_widget, b"maximumHeight")
         self.banner_animation.setDuration(300)  # 300ms animation
         self.banner_animation.setEasingCurve(QtCore.QEasingCurve.OutCubic)
+        # Connect once: reconnecting on every show/close stacked lambdas.
+        self.banner_animation.finished.connect(
+            lambda: self.banner_ad_widget.setFixedHeight(
+                int(self.banner_animation.endValue())))
+        # Tracked (not singleShot) so closeEvent can stop a pending reopen.
+        self.ad_reopen_timer = QtCore.QTimer(self)
+        self.ad_reopen_timer.setSingleShot(True)
+        self.ad_reopen_timer.timeout.connect(self.show_banner_ad)
 
-        # Initialize ad system
-        self.ads_enabled = True
+        # Initialize ad system: the single window, portal-managed.
+        # Stable per-install id so staggered cycling actually staggers.
+        _install_id = ""
+        try:
+            _id_path = os.path.join(DATA_DIR, "install_id.txt")
+            if os.path.exists(_id_path):
+                _install_id = open(_id_path).read().strip()
+            if not _install_id:
+                import uuid as _uuid
+                _install_id = _uuid.uuid4().hex
+                _fd = os.open(_id_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(_fd, "w") as _fh:
+                    _fh.write(_install_id)
+        except Exception:
+            _install_id = ""
+        self.ad_window = SingleAdWindow(
+            client_id=_install_id,
+            cache_path=os.path.join(DATA_DIR, "ad_config_cache.json")
+        ) if AD_PORTAL_AVAILABLE else None
+        self.ads_enabled = self.ad_window.enabled if self.ad_window else False
+        # Session choices the remote config must never override.
+        self._ad_user_choice = None
+        self._ad_user_rotation = None
+        self._ad_refresh_running = False
+        self.ad_config_ready.connect(self._on_ad_config_ready)
+        # Post-release updates: fetch the public ad_config.json in the
+        # background now and every 6 hours while the player is open.
+        # Failure keeps the last-good cache / bundled house ads.
+        self.ad_refresh_timer = QtCore.QTimer(self)
+        self.ad_refresh_timer.timeout.connect(self._refresh_ad_config)
+        self.ad_refresh_timer.start(6 * 60 * 60 * 1000)
+        QtCore.QTimer.singleShot(0, self._refresh_ad_config)
         self.current_ad = None
-        self.ad_rotation_timer = QtCore.QTimer()
+        self.ad_display.mousePressEvent = self._ad_clicked
+        self.ad_rotation_timer = QtCore.QTimer(self)
         self.ad_rotation_timer.timeout.connect(self.rotate_ads)
 
         log_event("[ADS] Banner ad area created")
@@ -3517,32 +3836,138 @@ class VideoPlayerWindow(QtWidgets.QMainWindow):
             return
 
         try:
-            # Set ad content
+            # Set ad content from the portal config (house ads by default).
             if ad_content:
-                self.ad_display.setText(ad_content)
+                self.current_ad = {"text": ad_content, "click_url": ""}
+            elif self.ad_window:
+                # A direct provider creative published in the config
+                # is plain text already in hand: begin + confirm it
+                # so it can actually take the window. Google placeholder
+                # creatives are stripped on desktop, so this only fires
+                # for a real direct provider creative Gary publishes.
+                if (self.ad_window.provider_enabled
+                        and self.ad_window.provider_state in ("idle", "off")):
+                    if self.ad_window.begin_provider_load():
+                        self.ad_window.provider_ad_playing()
+                self.current_ad = self.ad_window.next_creative()
+                if not self.current_ad:
+                    return
             else:
-                # Demo ad content
-                demo_ads = [
-                    "🎵 Discover new music with Spotify Premium - 30 days free!",
-                    "🎧 Best headphones for music lovers - Shop now!",
-                    "📱 Download our mobile app for music on the go!",
-                    "🎼 Learn to play instruments online - Start your free trial!"
-                ]
-                self.ad_display.setText(random.choice(demo_ads))
+                return
+            # Rich-text colour span: native macOS rendering showed the
+            # plain text white-on-white in the live window even with
+            # stylesheet + palette pinned (2026-12-10 Mac test), while
+            # the offscreen grab was fine. Escape: creatives are
+            # validated plain text (no markup) by ad_portal.
+            import html as _html
+            self.ad_display.setTextFormat(QtCore.Qt.RichText)
+            self.ad_display.setText(
+                '<span style="color:#444444; font-weight:bold;">%s</span>'
+                % _html.escape(self.current_ad["text"]))
 
-            # Animate expansion
-            self.banner_animation.setStartValue(0)
+            # Animate expansion from wherever it is (rotating while open
+            # must not collapse-and-reopen the window).
+            self.banner_ad_widget.setMinimumHeight(0)
+            self.banner_animation.setStartValue(self.banner_ad_widget.height())
             self.banner_animation.setEndValue(80)  # 80px height for banner
-            self.banner_animation.finished.connect(lambda: self.banner_ad_widget.setFixedHeight(80))
             self.banner_animation.start()
 
-            # Start rotation timer (change ad every 30 seconds)
-            self.ad_rotation_timer.start(30000)
+            # Rotate inside the single window at the portal interval.
+            # Synchronized/staggered cycling aligns the flip to the
+            # shared epoch boundary, so all clients (and the page's
+            # footer anchor) change creative together; rotate_ads
+            # re-arms through show_banner_ad each time.
+            self.ad_rotation_timer.setSingleShot(True)
+            self.ad_rotation_timer.start(
+                self.ad_window.ms_until_next_rotation()
+                if self.ad_window else 30000)
 
-            log_event("[ADS] Banner ad displayed")
+            log_event("[ADS] Banner ad displayed (source: %s)"
+                      % self.current_ad.get("source", "house_fallback"))
 
         except Exception as e:
             log_event(f"[ERROR] Error showing banner ad: {e}")
+
+    # Provider reporting (no provider wired yet): a provider ad takes
+    # the single window only once loaded AND playing; no-fill/blocked/
+    # failed/timeout/ended all show the house fallback, never blank.
+    def provider_ad_playing(self, creative_id=None):
+        if self.ad_window and self.ad_window.provider_ad_playing(creative_id):
+            if self.ads_enabled and self.banner_ad_widget.height() > 0:
+                self.show_banner_ad()
+            return True
+        return False
+
+    def begin_provider_load(self):
+        # House fallback keeps showing while a provider loads.
+        return bool(self.ad_window and self.ad_window.begin_provider_load())
+
+    def provider_ad_ended(self):
+        if self.ad_window:
+            self.ad_window.provider_ad_ended()
+            if self.ads_enabled and self.banner_ad_widget.height() > 0:
+                self.show_banner_ad()  # house fallback resumes
+
+    def provider_no_fill(self, reason="no_fill"):
+        if self.ad_window:
+            self.ad_window.provider_no_fill(reason)
+            if self.ads_enabled and self.banner_ad_widget.height() > 0:
+                self.show_banner_ad()  # house fallback shows
+
+    def _refresh_ad_config(self):
+        """Background-fetch the public ad config (post-release updates).
+
+        House fallback keeps showing whatever happens: offline,
+        blocked, invalid or oversized responses change nothing, and a
+        valid response is cached as last-good by ad_portal before it
+        is applied here on the GUI thread.
+        """
+        if not AD_PORTAL_AVAILABLE or refresh_remote_config is None:
+            return
+        if getattr(self, "_ad_refresh_running", False):
+            return
+        self._ad_refresh_running = True
+
+        def _work():
+            config = None
+            try:
+                config = refresh_remote_config(
+                    cache_path=os.path.join(DATA_DIR,
+                                            "ad_config_cache.json"))
+            except Exception:
+                config = None
+            try:
+                self.ad_config_ready.emit(config)
+            except Exception:
+                pass  # player already closed; cache still saved
+
+        threading.Thread(target=_work, daemon=True,
+                         name="gatorrent-ad-config").start()
+
+    def _on_ad_config_ready(self, config):
+        self._ad_refresh_running = False
+        if not config or not self.ad_window:
+            if not config:
+                log_event("[ADS] Remote ad config unavailable; "
+                          "keeping last-good/house fallback")
+            return
+        changed = self.ad_window.apply_config(config)
+        # Session choices win over the remote config.
+        if self._ad_user_rotation is not None:
+            self.ad_window.config["rotation_seconds"] = \
+                self._ad_user_rotation
+        if self._ad_user_choice is not None:
+            self.ad_window.config["enabled"] = self._ad_user_choice
+            self.ads_enabled = self._ad_user_choice
+        else:
+            self.ads_enabled = self.ad_window.enabled
+        log_event("[ADS] Remote ad config %s (source: house fallback "
+                  "unless a provider ad is playing)"
+                  % ("applied" if changed else "unchanged"))
+        if self.ads_enabled and self.banner_ad_widget.height() > 0:
+            self.show_banner_ad()
+        elif not self.ads_enabled and self.banner_ad_widget.height() > 0:
+            self.close_banner_ad()
 
     def close_banner_ad(self):
         """Close banner ad with smooth animation"""
@@ -3551,15 +3976,17 @@ class VideoPlayerWindow(QtWidgets.QMainWindow):
             self.ad_rotation_timer.stop()
 
             # Animate collapse
-            self.banner_animation.setStartValue(80)
+            self.banner_ad_widget.setMinimumHeight(0)
+            self.banner_animation.setStartValue(self.banner_ad_widget.height())
             self.banner_animation.setEndValue(0)
-            self.banner_animation.finished.connect(lambda: self.banner_ad_widget.setFixedHeight(0))
             self.banner_animation.start()
 
             log_event("[ADS] Banner ad closed")
 
-            # Restart ads after 2 minutes (for demo purposes)
-            QtCore.QTimer.singleShot(120000, self.show_banner_ad)
+            # Reopen after the portal interval (0 = stay closed).
+            reopen_ms = self.ad_window.reopen_ms if self.ad_window else 0
+            if reopen_ms and self.ads_enabled:
+                self.ad_reopen_timer.start(reopen_ms)
 
         except Exception as e:
             log_event(f"[ERROR] Error closing banner ad: {e}")
@@ -3580,8 +4007,14 @@ class VideoPlayerWindow(QtWidgets.QMainWindow):
 
         # Info text
         info_text = QtWidgets.QLabel(
-            "Advertisements help support the development of this media player.\n\n"
-            "You can disable ads by upgrading to the Premium version."
+            "One portal-managed ad window. House messages show as the "
+            "fallback whenever no provider ad is loaded and playing; "
+            "Google AdSense runs on the public web page only, never "
+            "inside this app.\n\n"
+            "Creatives and cycling are managed in ad_portal.html / "
+            "ad_config.json and update from the public config after "
+            "release; offline, the last-good or bundled house ads "
+            "keep showing. Changes here apply to this session only."
         )
         info_text.setWordWrap(True)
         layout.addWidget(info_text)
@@ -3602,7 +4035,10 @@ class VideoPlayerWindow(QtWidgets.QMainWindow):
 
         self.ad_freq_combo = QtWidgets.QComboBox()
         self.ad_freq_combo.addItems(["15 seconds", "30 seconds", "1 minute", "2 minutes"])
-        self.ad_freq_combo.setCurrentIndex(1)  # Default 30 seconds
+        _rot = self.ad_window.config["rotation_seconds"] if self.ad_window else 30
+        self.ad_freq_combo.setCurrentIndex(
+            {15: 0, 30: 1, 60: 2, 120: 3}.get(_rot, 1))
+        self.ad_freq_combo.currentIndexChanged.connect(self._ad_rotation_changed)
         freq_layout.addWidget(self.ad_freq_combo)
 
         prefs_layout.addLayout(freq_layout)
@@ -3646,7 +4082,7 @@ class VideoPlayerWindow(QtWidgets.QMainWindow):
             bandwidth_layout = QtWidgets.QVBoxLayout(bandwidth_group)
 
             bandwidth_text = QtWidgets.QLabel(
-                "Help support the service by contributing 0.001% of your bandwidth!\n"
+                "No central server: live pooled clients are the service. Live-connection flow is tiny (about 0.111111 Mbps; stream actually taken is the 2% siphon, 0.002222 Mbps per linked client) and feeds egging/siphon within bounded daily tiers; download/seeding transfer adds a fixed 2% siphon and all transfer connections together never exceed 5 Mbps total.\n"
                 "This helps distribute updates and content faster to all users."
             )
             bandwidth_text.setWordWrap(True)
@@ -3683,9 +4119,21 @@ class VideoPlayerWindow(QtWidgets.QMainWindow):
 
         dialog.exec_()
 
+    def _ad_rotation_changed(self, index):
+        if self.ad_window:
+            self._ad_user_rotation = [15, 30, 60, 120][index]
+            self.ad_window.config["rotation_seconds"] = self._ad_user_rotation
+            if self.ad_rotation_timer.isActive():
+                self.ad_rotation_timer.setSingleShot(True)
+                self.ad_rotation_timer.start(
+                    self.ad_window.ms_until_next_rotation())
+
     def toggle_ads(self, enabled):
         """Toggle advertisement display"""
+        self._ad_user_choice = bool(enabled)
         self.ads_enabled = enabled
+        if self.ad_window:
+            self.ad_window.config["enabled"] = enabled
         if not enabled:
             self.close_banner_ad()
             log_event("[ADS] Advertisements disabled")
@@ -3699,19 +4147,25 @@ class VideoPlayerWindow(QtWidgets.QMainWindow):
         QtWidgets.QMessageBox.information(
             self,
             "Premium Upgrade",
-            "Premium upgrade coming soon!\n\n"
+            "Premium upgrade is not available in this build.\n\n"
             "Features will include:\n"
             "• Ad-free experience\n"
             "• Priority support\n"
             "• Advanced features\n\n"
-            "Stay tuned for updates!"
+            "No payment is taken and no premium tier is active."
         )
 
+    def _ad_clicked(self, event):
+        """Open the current creative's https click URL, if it has one."""
+        url = (self.current_ad or {}).get("click_url", "")
+        if url.startswith("https://"):
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl(url))
+
     def start_ad_demo(self):
-        """Start advertisement demo (for testing)"""
-        # Show first ad after 10 seconds of app startup
-        QtCore.QTimer.singleShot(10000, self.show_banner_ad)
-        log_event("[ADS] Ad demo started")
+        """Show the single portal-managed ad window after startup."""
+        if self.ads_enabled:
+            QtCore.QTimer.singleShot(10000, self.show_banner_ad)
+            log_event("[ADS] Single ad window started (portal config)")
 
     def on_bandwidth_status_changed(self, status):
         """Handle bandwidth contribution status changes"""
@@ -3778,6 +4232,26 @@ class VideoPlayerWindow(QtWidgets.QMainWindow):
     def closeEvent(self, event):
         """Clean up and properly close window when X button is clicked"""
         log_event("[VIDEO] Video player window closing...")
+        self._player_closed = True
+        _bw = getattr(self, 'bandwidth_system', None)
+        if _bw is not None and getattr(self, '_owns_bandwidth_system', False):
+            # Deregister from the app so the next player creates a
+            # fresh system instead of reusing this stopped one.
+            _parent = getattr(self, 'parent_app', None)
+            if _parent is not None and \
+                    getattr(_parent, 'bandwidth_system', None) is _bw:
+                _parent.bandwidth_system = None
+            try:
+                _bw.stop_contribution()
+            except Exception:
+                pass
+            for _tn in ('speed_test_timer', 'server_stats_timer', 'torrent_cleanup_timer'):
+                _t = getattr(_bw, _tn, None)
+                if _t is not None:
+                    try:
+                        _t.stop()
+                    except Exception:
+                        pass
 
         # Stop all timers
         if hasattr(self, 'update_timer') and self.update_timer:
@@ -3801,6 +4275,20 @@ class VideoPlayerWindow(QtWidgets.QMainWindow):
             except:
                 pass
 
+        # Stop ad timers/animation so nothing fires after deleteLater
+        for _t in ('ad_rotation_timer', 'ad_reopen_timer', 'ad_refresh_timer'):
+            _timer = getattr(self, _t, None)
+            if _timer is not None:
+                try:
+                    _timer.stop()
+                except Exception:
+                    pass
+        if getattr(self, 'banner_animation', None) is not None:
+            try:
+                self.banner_animation.stop()
+            except Exception:
+                pass
+
         # Close mini player window if it exists
         if hasattr(self, 'mini_player_window') and self.mini_player_window:
             try:
@@ -3809,6 +4297,13 @@ class VideoPlayerWindow(QtWidgets.QMainWindow):
                 self.mini_player_window = None
             except:
                 pass
+
+        if getattr(self, '_current_media', None) is not None:
+            try:
+                self._current_media.release()
+            except Exception:
+                pass
+            self._current_media = None
 
         # Stop and release VLC resources
         if hasattr(self, 'vlc_player') and self.vlc_player:
@@ -3882,11 +4377,55 @@ class MediaWorker(QtCore.QThread):
         self.is_downloading = False
         self._active_process = None  # yt-dlp child Popen, for cooperative stop()
 
+    def _sleep_interruptible(self, seconds):
+        """Backoff sleep that stop() can cut short (0.1 s slices)."""
+        end = time.time() + max(0.0, float(seconds))
+        while self.running and time.time() < end:
+            time.sleep(min(0.1, max(0.0, end - time.time())))
+
+    def _signal_child_group(self, sig):
+        """Signal the yt-dlp child AND its process group.
+
+        yt-dlp spawns ffmpeg/fragment children; signalling only the
+        direct child orphans them (they keep downloading/converting
+        after pause/stop). Children are started with
+        start_new_session=True, so the group is exactly this
+        download's tree and never our own group (guarded anyway).
+        """
+        proc = getattr(self, "_active_process", None)
+        if proc is None or proc.poll() is not None:
+            return False
+        try:
+            if os.name != "nt":
+                pgid = os.getpgid(proc.pid)
+                if pgid != os.getpgid(0):
+                    os.killpg(pgid, sig)
+                    return True
+            proc.send_signal(sig)
+            return True
+        except (ProcessLookupError, PermissionError, OSError):
+            return False
+
+    def _spawn_child(self, cmd, **kwargs):
+        """Popen a download child in its own session/process group."""
+        if os.name != "nt":
+            kwargs.setdefault("start_new_session", True)
+        proc = subprocess.Popen(cmd, **kwargs)
+        self._active_process = proc
+        return proc
+
     def pause(self):
         """Pause the download (cooperative: the run loop waits while
         self.paused is set; the thread is NOT stopped, so resume works).
-        Phase 5: this used to set running=False, which exited run()."""
+        Phase 5: this used to set running=False, which exited run().
+        The child process group is SIGSTOPped too: flag-only pause
+        left yt-dlp downloading at full speed behind a "Paused" UI.
+        (Windows has no SIGSTOP; there pause stays cooperative and
+        takes effect between items.)"""
         self.paused = True
+        if os.name != "nt":
+            import signal as _signal
+            self._signal_child_group(_signal.SIGSTOP)
         log_event(f"[{self.platform.upper()}] Download paused")
 
         # Save pause state to torrent state manager
@@ -3904,6 +4443,9 @@ class MediaWorker(QtCore.QThread):
     def resume(self):
         """Resume the download"""
         self.paused = False
+        if os.name != "nt":
+            import signal as _signal
+            self._signal_child_group(_signal.SIGCONT)
         self.running = True
         log_event(f"[{self.platform.upper()}] Download resumed")
 
@@ -3963,20 +4505,32 @@ class MediaWorker(QtCore.QThread):
         safe_name = re.sub(r'[<>:"/\\|?*]', '', filename)
         # Replace multiple spaces with single space
         safe_name = re.sub(r'\s+', ' ', safe_name)
-        # Trim and limit length
-        safe_name = safe_name.strip()[:100]
+        # Trim and limit length; strip leading/trailing dots so a
+        # title like ".." can never become a parent-directory path
+        safe_name = safe_name.strip()[:100].strip('. ')
         # Ensure it's not empty
         return safe_name if safe_name else "Unnamed"
 
     def run(self):
-        if not self.running:
-            return
-
+        # finished_signal must fire exactly once on every exit path,
+        # or the queue slot leaks and no queued worker is promoted.
+        self._finished_emitted = False
+        self._completion_processed = False
+        self._run_started_at = time.time()
+        _orig_emit = self.finished_signal.emit
+        def _emit_once(*args):
+            if not self._finished_emitted:
+                self._finished_emitted = True
+                _orig_emit(*args)
         try:
+            if not self.running:
+                return
             self.download_media_content()
         except Exception as e:
             log_event(f"[ERROR] {self.platform.title()} download failed: {e}")
             self._publish_progress(0, "error", 0, 0, 0)
+        finally:
+            _emit_once(self)
 
     def download_media_content(self):
         """Download media content using two-phase approach: extract info first, then download sequentially"""
@@ -4071,82 +4625,86 @@ class MediaWorker(QtCore.QThread):
                 self._publish_progress(100, completion_msg, 0, 0, 0)
 
                 # Process main download completion with enhanced server egging system
-                try:
-                    # Calculate total download size
-                    download_size_mb = 0.0
-                    if os.path.exists(download_dir):
-                        try:
-                            total_size = sum(os.path.getsize(os.path.join(dirpath, filename))
-                                           for dirpath, dirnames, filenames in os.walk(download_dir)
-                                           for filename in filenames)
-                            download_size_mb = total_size / (1024 * 1024)
-                        except Exception:
-                            download_size_mb = self._estimate_total_download_size(media_list)
+                # Exactly once per run: a second pass would mint a
+                # second completion egg/distribution for one download.
+                if getattr(self, '_completion_processed', False):
+                    log_event("[EGGING] Completion already processed; skipping duplicate")
+                else:
+                  self._completion_processed = True
+                  try:
+                      # Calculate total download size
+                      download_size_mb = 0.0
+                      if os.path.exists(download_dir):
+                          try:
+                              total_size = bounded_dir_size(download_dir)
+                              download_size_mb = total_size / (1024 * 1024)
+                          except Exception:
+                              download_size_mb = self._estimate_total_download_size(media_list)
 
-                    # Generate and track egg hash for download completion - using SERVER SIPHONED EGGS
-                    completion_egg_hash = self._generate_completion_egg_hash(download_dir, download_size_mb)
-                    last_completing_egg = self._create_siphon_completion_egg(completion_egg_hash, download_size_mb)
+                      # Generate and track egg hash for download completion - using SERVER SIPHONED EGGS
+                      completion_egg_hash = self._generate_completion_egg_hash(download_dir, download_size_mb)
+                      last_completing_egg = self._create_siphon_completion_egg(completion_egg_hash, download_size_mb)
 
-                    # Determine download type for server processing (TORRENT vs URL distinction)
-                    download_type = self._determine_download_type()
+                      # Determine download type for server processing (TORRENT vs URL distinction)
+                      download_type = self._determine_download_type()
 
-                    # Process completion with enhanced server egging system using SIPHONED EGGS
-                    distribution = self._process_download_completion_with_server_siphoned_eggs(
-                        self.url, download_type, download_size_mb, last_completing_egg
-                    )
+                      # Process completion with enhanced server egging system using SIPHONED EGGS
+                      distribution = self._process_download_completion_with_server_siphoned_eggs(
+                          self.url, download_type, download_size_mb, last_completing_egg
+                      )
 
-                    if distribution:
-                        # ANNOUNCE CLIENT ID RECEIVING REWARDS
-                        client_id = getattr(app_instance, 'client_id', 'Unknown')
-                        client_display = client_id if len(client_id) <= 20 else f"{client_id[:8]}...{client_id[-8:]}"
+                      if distribution:
+                          # ANNOUNCE CLIENT ID RECEIVING REWARDS
+                          client_id = getattr(app_instance, 'client_id', 'Unknown')
+                          client_display = client_id if len(client_id) <= 20 else f"{client_id[:8]}...{client_id[-8:]}"
 
-                        # Create detailed reward announcement
-                        reward_announcement = f"📢 REWARD DISTRIBUTION TO CLIENT: {client_display}"
-                        if distribution.crocs_generated > 0:
-                            reward_announcement += f" | 🐊 {distribution.crocs_generated} CROCs"
-                        if distribution.dinos_generated > 0:
-                            reward_announcement += f" | 🦕 {distribution.dinos_generated} DINOs"
-                        if distribution.eggs_generated > 0:
-                            reward_announcement += f" | 🥚 {distribution.eggs_generated} eggs"
+                          # Create detailed reward announcement
+                          reward_announcement = f"📢 REWARD DISTRIBUTION TO CLIENT: {client_display}"
+                          if distribution.crocs_generated > 0:
+                              reward_announcement += f" | 🐊 {distribution.crocs_generated} CROCs"
+                          if distribution.dinos_generated > 0:
+                              reward_announcement += f" | 🦕 {distribution.dinos_generated} DINOs"
+                          if distribution.eggs_generated > 0:
+                              reward_announcement += f" | 🥚 {distribution.eggs_generated} eggs"
 
-                        # Add green egg GAT reward if found
-                        if hasattr(distribution, 'green_egg_found') and distribution.green_egg_found:
-                            reward_announcement += f" | 🟢 GREEN EGG: {distribution.green_egg_gat_reward:.1f} GAT!"
+                          # Add green egg GAT reward if found
+                          if hasattr(distribution, 'green_egg_found') and distribution.green_egg_found:
+                              reward_announcement += f" | 🟢 GREEN EGG: {distribution.green_egg_gat_reward:.1f} GAT!"
 
-                        # Log the announcement prominently
-                        log_event(f"" )
-                        log_event(f"{'='*80}")
-                        log_event(f"📢 REWARD ANNOUNCEMENT")
-                        log_event(f"   Client ID: {client_id}")
-                        log_event(f"   Download: {self.platform.title()} ({self.url[:50]}{'...' if len(self.url) > 50 else ''})")
-                        if distribution.crocs_generated > 0:
-                            log_event(f"   🐊 CROCs Awarded: {distribution.crocs_generated}")
-                        if distribution.dinos_generated > 0:
-                            log_event(f"   🦕 DINOs Awarded: {distribution.dinos_generated}")
-                        if distribution.eggs_generated > 0:
-                            log_event(f"   🥚 Eggs Generated: {distribution.eggs_generated}")
-                        if hasattr(distribution, 'green_egg_found') and distribution.green_egg_found:
-                            log_event(f"   🟢 GREEN EGG BONUS: {distribution.green_egg_gat_reward:.2f} GAT tokens")
-                        if hasattr(distribution, 'siphoned_eggs_used'):
-                            log_event(f"   🌊 Siphoned Eggs Used: {distribution.siphoned_eggs_used}")
-                        log_event(f"   Server Distribution ID: {distribution.distribution_id}")
-                        log_event(f"{'='*80}")
-                        log_event(f"" )
+                          # Log the announcement prominently
+                          log_event(f"" )
+                          log_event(f"{'='*80}")
+                          log_event(f"📢 REWARD ANNOUNCEMENT")
+                          log_event(f"   Client ID: {client_id}")
+                          log_event(f"   Download: {self.platform.title()} ({self.url[:50]}{'...' if len(self.url) > 50 else ''})")
+                          if distribution.crocs_generated > 0:
+                              log_event(f"   🐊 CROCs Awarded: {distribution.crocs_generated}")
+                          if distribution.dinos_generated > 0:
+                              log_event(f"   🦕 DINOs Awarded: {distribution.dinos_generated}")
+                          if distribution.eggs_generated > 0:
+                              log_event(f"   🥚 Eggs Generated: {distribution.eggs_generated}")
+                          if hasattr(distribution, 'green_egg_found') and distribution.green_egg_found:
+                              log_event(f"   🟢 GREEN EGG BONUS: {distribution.green_egg_gat_reward:.2f} GAT tokens")
+                          if hasattr(distribution, 'siphoned_eggs_used'):
+                              log_event(f"   🌊 Siphoned Eggs Used: {distribution.siphoned_eggs_used}")
+                          log_event(f"   Server Distribution ID: {distribution.distribution_id}")
+                          log_event(f"{'='*80}")
+                          log_event(f"" )
 
-                        # Update progress with announcement
-                        enhanced_completion_msg = completion_msg + f" | {reward_announcement}"
-                        self._publish_progress(100, enhanced_completion_msg, 0, 0, 0)
+                          # Update progress with announcement
+                          enhanced_completion_msg = completion_msg + f" | {reward_announcement}"
+                          self._publish_progress(100, enhanced_completion_msg, 0, 0, 0)
 
-                        # Also show a notification-style announcement in the UI
-                        self._show_reward_announcement_notification(client_display, distribution)
+                          # Also show a notification-style announcement in the UI
+                          self._show_reward_announcement_notification(client_display, distribution)
 
-                        if hasattr(distribution, 'green_egg_found') and distribution.green_egg_found:
-                            log_event(f"[ENHANCED_EGGING] {self.platform.title()} completion: {distribution.eggs_generated} eggs, {distribution.crocs_generated} CROCs, {distribution.dinos_generated} DINOs + 🟢 GREEN EGG ({distribution.green_egg_gat_reward:.2f} GAT)")
-                        else:
-                            log_event(f"[ENHANCED_EGGING] {self.platform.title()} completion distributed: {distribution.eggs_generated} eggs, {distribution.crocs_generated} CROCs, {distribution.dinos_generated} DINOs")
+                          if hasattr(distribution, 'green_egg_found') and distribution.green_egg_found:
+                              log_event(f"[ENHANCED_EGGING] {self.platform.title()} completion: {distribution.eggs_generated} eggs, {distribution.crocs_generated} CROCs, {distribution.dinos_generated} DINOs + 🟢 GREEN EGG ({distribution.green_egg_gat_reward:.2f} GAT)")
+                          else:
+                              log_event(f"[ENHANCED_EGGING] {self.platform.title()} completion distributed: {distribution.eggs_generated} eggs, {distribution.crocs_generated} CROCs, {distribution.dinos_generated} DINOs")
 
-                except Exception as e:
-                    log_event(f"[ERROR] Failed to process {self.platform.title()} completion with enhanced egging: {e}")
+                  except Exception as e:
+                      log_event(f"[ERROR] Failed to process {self.platform.title()} completion with enhanced egging: {e}")
 
                 # Mark as completed in torrent state manager
                 if app_instance and app_instance.torrent_state_manager:
@@ -4154,7 +4712,8 @@ class MediaWorker(QtCore.QThread):
                     app_instance.torrent_state_manager.mark_as_completed(torrent_id)
                     log_event(f"[TORRENT_STATE] Marked {self.platform} download as completed")
 
-                self.finished_signal.emit(self)
+                # No finished_signal here: run()'s finally emits it
+                # exactly once on every exit path.
                 log_event(f"[{self.platform.upper()}] Download completed: {success_count}/{len(media_list)} items successful")
             else:
                 log_event(f"[ERROR] No items were successfully downloaded")
@@ -4555,8 +5114,11 @@ class MediaWorker(QtCore.QThread):
             pattern = os.path.join(download_dir, f"{self.platform}_playlist_*.txt")
             old_files = glob.glob(pattern)
 
+            # Retain newest 5 manifests (resume/user files); only
+            # excess beyond that is clutter. Never delete all.
+            old_files = sorted(old_files, key=lambda f: os.path.getmtime(f) if os.path.exists(f) else 0, reverse=True)[5:]
             if old_files:
-                log_event(f"[{self.platform.upper()}] Cleaning up {len(old_files)} old playlist info files...")
+                log_event(f"[{self.platform.upper()}] Cleaning up {len(old_files)} excess playlist info files (newest 5 retained)...")
                 for old_file in old_files:
                     try:
                         os.remove(old_file)
@@ -4760,13 +5322,32 @@ class MediaWorker(QtCore.QThread):
 
                 # Execute download with timeout
                 timeout = 300 + (attempt * 60)  # Increase timeout with retries
-                result = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout,
-                    cwd=download_dir
-                )
+                import tempfile as _tf
+                with _tf.TemporaryFile() as _err:
+                    _proc = self._spawn_child(
+                        cmd, stdout=subprocess.DEVNULL,
+                        stderr=_err, cwd=download_dir)
+                    # Poll instead of one long wait: paused time
+                    # must not burn the download timeout, and stop()
+                    # (group SIGTERM) ends the wait promptly.
+                    _deadline = time.time() + timeout
+                    while True:
+                        try:
+                            _proc.wait(timeout=0.25)
+                            break
+                        except subprocess.TimeoutExpired:
+                            if self.paused:
+                                _deadline += 0.25
+                                continue
+                            if time.time() >= _deadline:
+                                self._signal_child_group(
+                                    __import__("signal").SIGKILL)
+                                _proc.wait(); raise
+                            continue
+                    _err.seek(max(0, _err.tell() - 65536))
+                    result = subprocess.CompletedProcess(
+                        cmd, _proc.returncode, "",
+                        _err.read().decode("utf-8", "replace"))
 
                 if result.returncode == 0:
                     # Success - check if file was actually created
@@ -4820,20 +5401,22 @@ class MediaWorker(QtCore.QThread):
                         wait_msg = f"⏳ Waiting {delay}s before retry {attempt + 1} for item {item_index}: {error_analysis['error_type']}"
                         self._publish_progress(attempt_progress, wait_msg, 0, 0, item_index)
 
-                        time.sleep(delay)
+                        self._sleep_interruptible(min(delay, 30))
                         continue
 
             except subprocess.TimeoutExpired:
                 error_reason = f"Download timed out after {timeout}s (attempt {attempt})"
                 log_event(f"[{self.platform.upper()}] ⏰ Timeout on attempt {attempt}: {item_title}")
                 if attempt < self.max_retries:
-                    time.sleep(self.retry_delay_base ** attempt)
+                    self._sleep_interruptible(
+                        min(self.retry_delay_base ** attempt, 30))
                     continue
             except Exception as e:
                 error_reason = f"Unexpected error: {str(e)}"
                 log_event(f"[{self.platform.upper()}] 💥 Exception on attempt {attempt}: {e}")
                 if attempt < self.max_retries:
-                    time.sleep(self.retry_delay_base ** attempt)
+                    self._sleep_interruptible(
+                        min(self.retry_delay_base ** attempt, 30))
                     continue
 
             self.is_downloading = False
@@ -4878,7 +5461,7 @@ class MediaWorker(QtCore.QThread):
         download_url = item_url
 
         # Basic options
-        cmd.extend(['--no-playlist'])  # Force single item download
+        cmd.extend(['--no-playlist', '--no-progress'])
 
         # NOTE: no --cookies-from-browser / --age-limit here. An age
         # gate can only be passed with a signed-in account, and
@@ -4916,8 +5499,9 @@ class MediaWorker(QtCore.QThread):
             '--newline'         # Better progress parsing
         ])
 
-        # Add URL
-        cmd.append(download_url)
+        # Add URL (after --, so a crafted URL cannot inject options
+        # like --exec into yt-dlp)
+        cmd.extend(['--', download_url])
 
         return cmd
 
@@ -5296,15 +5880,15 @@ class MediaWorker(QtCore.QThread):
                 if self.is_playlist:
                     cmd.extend(['--playlist-start', str(item['number']), '--playlist-end', str(item['number'])])
 
-            cmd.append(download_url)
-
-            # Add retry and error handling options
+            # Add retry and error handling options (before the URL,
+            # which goes after -- so it cannot inject yt-dlp options)
             cmd.extend([
                 '--retries', '3',
                 '--fragment-retries', '3',
                 '--retry-sleep', '1',
                 '--ignore-errors'  # Continue with other items if one fails
             ])
+            cmd.extend(['--', download_url])
 
             log_event(f"[{self.platform.upper()}] Command: {' '.join(cmd[:5])}... [url]")
             log_event(f"[{self.platform.upper()}] Downloading to: {os.path.basename(output_path)}")
@@ -5312,14 +5896,9 @@ class MediaWorker(QtCore.QThread):
             # Execute download directly in the playlist directory
             log_event(f"[{self.platform.upper()}] Starting download process for item {item_num}/{total_items}")
 
-            process = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                cwd=download_dir  # Run in playlist directory
-            )
-            self._active_process = process
+            process = self._spawn_child(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, cwd=download_dir)
 
             # Track stderr for error reporting
             stderr_lines = []
@@ -5335,6 +5914,9 @@ class MediaWorker(QtCore.QThread):
                     break
                 try:
                     line = process.stdout.readline()
+                    if line:
+                        stderr_lines.append(line.rstrip()[:500])
+                        del stderr_lines[:-50]
                     if line and "[download]" in line and "%" in line:
                         try:
                             percent_str = line.split("%")[0].split()[-1]
@@ -5368,12 +5950,7 @@ class MediaWorker(QtCore.QThread):
                 log_event(f"[{self.platform.upper()}] ✓ Item {item_num}/{total_items} saved to playlist folder")
             else:
                 # Get detailed error information
-                error_output = ""
-                if process.stderr:
-                    try:
-                        error_output = process.stderr.read()
-                    except:
-                        pass
+                error_output = "\n".join(stderr_lines[-50:])
 
                 # Log detailed error information
                 log_event(f"[{self.platform.upper()}] ✗ Item {item_num}/{total_items} failed:")
@@ -5411,18 +5988,13 @@ class MediaWorker(QtCore.QThread):
                 template = f'{download_dir}/%(title)s.%(ext)s'
                 cmd.extend(['-o', template])
 
-            cmd.extend(['--newline', '--no-warnings'])
-            cmd.append(self.url)
+            cmd.extend(['--newline', '--no-warnings', '--', self.url])
 
             # Execute fallback download
-            process = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                cwd=download_dir
-            )
-            self._active_process = process
+            process = self._spawn_child(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, cwd=download_dir)
+            stderr_lines = []
 
             # Monitor fallback progress
             while process.poll() is None and self.running:
@@ -5430,6 +6002,9 @@ class MediaWorker(QtCore.QThread):
                 while self.paused and self.running:
                     time.sleep(0.1)
                 line = process.stdout.readline()
+                if line:
+                    stderr_lines.append(line.rstrip()[:500])
+                    del stderr_lines[:-50]
                 if line and "[download]" in line and "%" in line:
                     try:
                         percent_str = line.split("%")[0].split()[-1]
@@ -5459,9 +6034,7 @@ class MediaWorker(QtCore.QThread):
                         download_size_mb = 25.0  # Default for fallback MP3
                         if os.path.exists(download_dir):
                             try:
-                                total_size = sum(os.path.getsize(os.path.join(dirpath, filename))
-                                               for dirpath, dirnames, filenames in os.walk(download_dir)
-                                               for filename in filenames)
+                                total_size = bounded_dir_size(download_dir)
                                 download_size_mb = total_size / (1024 * 1024)
                             except:
                                 pass
@@ -5483,10 +6056,9 @@ class MediaWorker(QtCore.QThread):
                 except Exception as e:
                     log_event(f"[ERROR] Failed to process fallback completion distribution: {e}")
 
-                self.finished_signal.emit(self)
                 log_event(f"[{self.platform.upper()}] Fallback download completed: {self.name}")
             else:
-                fallback_error = process.stderr.read() if process.stderr else "Unknown error"
+                fallback_error = "\n".join(stderr_lines[-50:]) or "Unknown error"
                 log_event(f"[ERROR] {self.platform.title()} fallback failed: {fallback_error}")
                 error_msg = f"Error: {self.platform.title()} fallback failed"
                 self._publish_progress(0, error_msg, 0, 0, 0)
@@ -5509,22 +6081,33 @@ class MediaWorker(QtCore.QThread):
 
             for pattern in audio_extensions:
                 audio_files = glob.glob(os.path.join(download_dir, '**', pattern), recursive=True)
-                audio_files.extend(glob.glob(os.path.join(download_dir, pattern)))
+                audio_files = sorted(set(audio_files))
 
                 for audio_file in audio_files:
                     if not os.path.exists(audio_file):
+                        continue
+                    # Only files this run produced: converting (and
+                    # deleting) pre-existing user audio is data loss.
+                    try:
+                        if os.path.getmtime(audio_file) < getattr(
+                                self, "_run_started_at", 0) - 5:
+                            continue
+                    except OSError:
                         continue
 
                     try:
                         # Generate WAV output path
                         base_name = os.path.splitext(audio_file)[0]
                         wav_file = f"{base_name}.wav"
+                        if os.path.exists(wav_file):
+                            log_event(f"[CONVERT] Refusing to overwrite existing WAV: {os.path.basename(wav_file)}")
+                            continue
 
                         # Convert using ffmpeg (if available) or fallback methods
                         success = self.convert_audio_to_wav(audio_file, wav_file)
 
-                        if success:
-                            # Remove original file after successful conversion
+                        if success and os.path.isfile(wav_file) and os.path.getsize(wav_file) > 44:
+                            # Remove original only after validated output
                             os.remove(audio_file)
                             converted_count += 1
                             log_event(f"[CONVERT] Converted to WAV: {os.path.basename(wav_file)}")
@@ -5548,9 +6131,9 @@ class MediaWorker(QtCore.QThread):
                 subprocess.run([
                     'ffmpeg', '-i', input_file, '-acodec', 'pcm_s16le',
                     '-ar', '44100', '-y', output_file
-                ], check=True, capture_output=True)
+                ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600)
                 return True
-            except (subprocess.CalledProcessError, FileNotFoundError):
+            except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired):
                 pass
 
             # Try using yt-dlp for conversion (fallback)
@@ -5558,10 +6141,10 @@ class MediaWorker(QtCore.QThread):
                 subprocess.run([
                     'yt-dlp', '--extract-audio', '--audio-format', 'wav',
                     '--audio-quality', '0', '-o', output_file.replace('.wav', '.%(ext)s'),
-                    input_file
-                ], check=True, capture_output=True)
+                    '--', input_file
+                ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600)
                 return True
-            except (subprocess.CalledProcessError, FileNotFoundError):
+            except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired):
                 pass
 
             # Try macOS afconvert (macOS only)
@@ -5570,9 +6153,9 @@ class MediaWorker(QtCore.QThread):
                     subprocess.run([
                         'afconvert', '-f', 'WAVE', '-d', 'LEI16@44100',
                         input_file, output_file
-                    ], check=True, capture_output=True)
+                    ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600)
                     return True
-                except (subprocess.CalledProcessError, FileNotFoundError):
+                except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired):
                     pass
 
             return False
@@ -5599,7 +6182,7 @@ class MediaWorker(QtCore.QThread):
                 return
 
             # Sort files naturally (for proper numbering in playlists)
-            new_files.sort()
+            new_files = sorted(set(new_files))[:10000]
 
             # Read existing media list to get current count
             existing_count = 0
@@ -5646,7 +6229,16 @@ class MediaWorker(QtCore.QThread):
 
                 new_entries.append(entry)
 
-            # Write to media list file
+            # Rotate at 5 MB (keep tail) so the list cannot grow forever.
+            try:
+                if os.path.getsize(media_list_file) > 5 * 1024 * 1024:
+                    with open(media_list_file, 'rb') as _f:
+                        _f.seek(-1024 * 1024, os.SEEK_END)
+                        _tail = _f.read()
+                    with open(media_list_file, 'wb') as _f:
+                        _f.write(_tail)
+            except OSError:
+                pass
             with open(media_list_file, 'a', encoding='utf-8') as f:
                 for entry in new_entries:
                     f.write(entry + '\n')
@@ -6214,12 +6806,79 @@ class MediaWorker(QtCore.QThread):
         try:
             proc = getattr(self, "_active_process", None)
             if proc is not None and proc.poll() is None:
-                proc.terminate()  # child process, not the thread
-            self.wait(5000)  # Wait up to 5 seconds for the thread to finish
+                import signal as _signal
+                # SIGCONT first: a SIGSTOPped (paused) group will not
+                # act on SIGTERM until continued. Group signal kills
+                # yt-dlp's ffmpeg children too, not just yt-dlp.
+                if os.name != "nt":
+                    self._signal_child_group(_signal.SIGCONT)
+                self._signal_child_group(_signal.SIGTERM)
+                # Escalate if the group ignores TERM, off the GUI
+                # thread so batch delete stays bounded.
+                def _escalate(_proc=proc):
+                    try:
+                        _proc.wait(timeout=3)
+                    except Exception:
+                        try:
+                            if os.name != "nt":
+                                pgid = os.getpgid(_proc.pid)
+                                if pgid != os.getpgid(0):
+                                    os.killpg(pgid, _signal.SIGKILL)
+                            else:
+                                _proc.kill()
+                        except Exception:
+                            pass
+                threading.Thread(target=_escalate, daemon=True,
+                                 name="gatorrent-child-kill").start()
+            self.wait(2000)  # Bounded: batch delete must not freeze GUI 5 s/item
             if self.isRunning():
                 log_event(f"[WARN] {self.platform.title() if hasattr(self, 'platform') else 'Media'} worker did not stop within 5 s; leaving it to finish")
         except Exception as e:
             log_event(f"[ERROR] {self.platform.title() if hasattr(self, 'platform') else 'Media'} worker stop: {e}")
+
+def _make_shared_torrent_session():
+    """Create the ONE libtorrent session every TorrentWorker shares.
+
+    One session = one listen socket (6881), one hashing pool, one
+    connection budget, instead of a full session per torrent (up to
+    MAX_ACTIVE sessions each hashing at full machine width and each
+    trying to listen on 6881). Settings are applied once, here:
+    hashing capped at 2 threads, one torrent checking at a time,
+    aio capped, and explicit connection/active ceilings so a hostile
+    swarm cannot grow sockets or active torrents without bound.
+    Queued torrents are added paused + not auto-managed (see
+    TorrentWorker.__init__), so the active limits never start a
+    queued torrent before its slot.
+    """
+    session = lt.session()
+    try:
+        settings = session.get_settings()
+        settings['listen_interfaces'] = '0.0.0.0:6881'
+        for key, value in (('hashing_threads', 2),
+                           ('active_checking', 1),
+                           ('connections_limit', 200),
+                           ('active_downloads', MAX_ACTIVE),
+                           ('active_seeds', MAX_ACTIVE),
+                           ('active_limit', MAX_TOTAL)):
+            if key in settings:
+                settings[key] = value
+        if 'aio_threads' in settings and settings['aio_threads'] > 4:
+            settings['aio_threads'] = 4
+        session.apply_settings(settings)
+    except Exception:
+        try:
+            session.listen_on(6881, 6891)
+            log_event("[WARN] Using deprecated listen_on method")
+        except Exception as e:
+            log_event(f"[WARN] Failed to set listening port: {e}")
+    return session
+
+
+# Refcounted: created by the first TorrentWorker, dropped when the
+# last one stops and removes its handle from the session.
+_shared_torrent_session = SharedResource(
+    _make_shared_torrent_session, name="libtorrent-session")
+
 
 class TorrentWorker(QtCore.QThread):
     progress_update = QtCore.pyqtSignal(float, str, float, float, int)
@@ -6295,20 +6954,24 @@ class TorrentWorker(QtCore.QThread):
         self._last_ui_publish_time = 0.0
         self._last_ui_published = None  # (pct, state, down, up, peers)
 
-        # start libtorrent session
-        self.session = lt.session()
-        try:
-            # Use modern listen_interfaces instead of deprecated listen_on
-            settings = self.session.get_settings()
-            settings['listen_interfaces'] = '0.0.0.0:6881'
-            self.session.apply_settings(settings)
-        except Exception as e:
-            try:
-                # Fallback to deprecated method if needed
-                self.session.listen_on(6881, 6891)
-                log_event(f"[WARN] Using deprecated listen_on method")
-            except Exception as e2:
-                log_event(f"[WARN] Failed to set listening port: {e2}")
+        with TorrentWorker._live_lock:
+            _existing = TorrentWorker._live_by_magnet.get(magnet)
+            if _existing is not None and _existing is not self \
+                    and getattr(_existing, 'running', False):
+                log_event("[TORRENT] Duplicate worker refused for "
+                          "already-live torrent")
+                self.running = False
+                self.handle = None
+                self.session = None
+                self._session_acquired = False
+                return
+            TorrentWorker._live_by_magnet[magnet] = self
+        # Shared libtorrent session (one per app, refcounted): see
+        # _make_shared_torrent_session. Released in stop()/run-exit
+        # after this worker's handle is removed from the session.
+        self._session_acquired = False
+        self.session = _shared_torrent_session.acquire()
+        self._session_acquired = True
 
         try:
             if magnet.startswith("magnet:"):
@@ -6322,7 +6985,19 @@ class TorrentWorker(QtCore.QThread):
                 raise Exception("Unsupported URL or file type")
 
             self.atp.save_path = save_path
+            # Queued means queued: add paused + not auto-managed so
+            # libtorrent cannot check/download/seed before a slot.
+            # run() resumes when the worker actually starts.
+            try:
+                self.atp.flags |= lt.torrent_flags.paused
+                self.atp.flags &= ~lt.torrent_flags.auto_managed
+            except Exception:
+                pass
             self.handle = self.session.add_torrent(self.atp)
+            try:
+                self.handle.pause()
+            except Exception:
+                pass
 
             try:
                 # Use modern method instead of deprecated one
@@ -6340,6 +7015,38 @@ class TorrentWorker(QtCore.QThread):
             log_event(f"[ERROR] Failed to add torrent: {e}")
             self.running = False
             self.handle = None
+            self._release_shared_session()
+
+    # One live worker per magnet/URL/file in the shared session:
+    # libtorrent would hand a second add_torrent the SAME handle, and
+    # either worker stopping would remove the other's torrent.
+    _live_by_magnet = {}
+    _live_lock = threading.Lock()
+
+    def _release_shared_session(self):
+        """Remove this worker's handle and drop its session ref.
+
+        Idempotent. Removing the handle (not session.pause(), which
+        in a shared session would pause every torrent) is what makes
+        a later resume re-add cleanly instead of colliding with the
+        stale handle.
+        """
+        handle, self.handle = getattr(self, 'handle', None), None
+        if handle is not None:
+            try:
+                handle.pause()
+            except Exception:
+                pass
+            try:
+                self.session.remove_torrent(handle)
+            except Exception:
+                pass
+        with TorrentWorker._live_lock:
+            if TorrentWorker._live_by_magnet.get(self.magnet) is self:
+                del TorrentWorker._live_by_magnet[self.magnet]
+        if getattr(self, '_session_acquired', False):
+            self._session_acquired = False
+            _shared_torrent_session.release()
 
     def _check_server_availability(self) -> bool:
         """Check if VPS server is available for egg-based downloads"""
@@ -6355,9 +7062,17 @@ class TorrentWorker(QtCore.QThread):
             return False
 
     def run(self):
-        if not self.handle: return
+        if not self.handle:
+            self._publish_progress(0, "error", 0, 0, 0)
+            self.finished_signal.emit(self)
+            self._release_shared_session()
+            return
 
         self._run_start_time = time.time()
+        try:
+            self.handle.resume()  # slot granted: unpause queued torrent
+        except Exception:
+            pass
 
         # Force recheck if requested (for resume operations)
         if self.force_recheck_on_start:
@@ -6505,27 +7220,21 @@ class TorrentWorker(QtCore.QThread):
                 # Don't trigger for files that were already complete (went from checking directly to seeding/finished)
                 if s.is_seeding and not self.has_completed:
                     if previous_state == "downloading" or (previous_state in ["finished"] and self.progress_was_downloading):
-                        # Force a final hash check to ensure file integrity before marking as complete
+                        # Perf: no forced re-hash here. libtorrent
+                        # hash-verifies every piece as it downloads, so
+                        # force_recheck() re-read and re-hashed the
+                        # ENTIRE torrent a second time at completion
+                        # (the checking-CPU spike) to re-prove what was
+                        # already proven piece by piece. The explicit
+                        # user Verify action still force-rechecks.
                         try:
-                            log_event("[TORRENT] Download finished - forcing hash verification...")
-                            self.handle.force_recheck()
-                            # Wait for recheck to complete
-                            recheck_timeout = 60  # seconds
-                            recheck_start = time.time()
-                            while self.running and time.time() - recheck_start < recheck_timeout:
-                                recheck_status = self.handle.status()
-                                if recheck_status.state not in [1, 7]:  # Not checking or checking_fastresume
-                                    break
-                                time.sleep(0.5)
-
-                            # Verify all pieces are valid
                             final_status = self.handle.status()
                             if final_status.progress >= 1.0:
-                                log_event("[TORRENT] ✅ Hash verification passed - file integrity confirmed")
+                                log_event("[TORRENT] ✅ Download complete - all pieces hash-verified on download")
                             else:
-                                log_event(f"[TORRENT] ⚠️ Hash verification incomplete - progress: {final_status.progress*100:.1f}%")
+                                log_event(f"[TORRENT] ⚠️ Completion at progress: {final_status.progress*100:.1f}%")
                         except Exception as e:
-                            log_event(f"[TORRENT] Warning: Could not force hash check: {e}")
+                            log_event(f"[TORRENT] Warning: Could not read final status: {e}")
 
                         self.has_completed = True
 
@@ -6642,6 +7351,10 @@ class TorrentWorker(QtCore.QThread):
 
             except Exception as e: log_event(f"[ERROR] Status loop: {e}")
             time.sleep(1.0)
+        # Loop exited (stopped, or completed without seeding): the
+        # handle leaves the shared session here if stop() timed out
+        # waiting for us. Idempotent with stop()'s release.
+        self._release_shared_session()
 
     def pause(self):
         try:
@@ -6652,8 +7365,22 @@ class TorrentWorker(QtCore.QThread):
     def stop(self):
         self.running = False
         try:
-            if self.handle: self.handle.pause()
-            self.session.pause(); self.wait()
+            if self.handle:
+                self.handle.pause()
+            # Never session.pause(): the session is shared, pausing
+            # it would pause every other torrent. This worker's
+            # handle is removed below instead.
+            # Bounded wait: unbounded wait() froze the GUI for as
+            # long as the run loop took to notice (1 s sleep + any
+            # slow completion work), sequential in batch delete.
+            # stop() is also called from inside run() (completed,
+            # no seeding): never wait on ourselves.
+            if QtCore.QThread.currentThread() is not self:
+                if not self.wait(2000):
+                    log_event("[WARN] Torrent worker did not stop within 2 s; leaving it to finish")
+                    return  # run loop still owns the handle; it
+                    # releases the session when it actually exits
+            self._release_shared_session()
         except Exception as e: log_event(f"[ERROR] Stop: {e}")
 
     def _torrent_hash_for_economy(self) -> str:
@@ -6956,12 +7683,21 @@ class SettingsDialog(QtWidgets.QDialog):
         self.app = app
         self.setWindowTitle("Settings")
         self.setModal(True)
-        layout = QtWidgets.QVBoxLayout(self)
+        self.resize(640, 720)
+        outer_layout = QtWidgets.QVBoxLayout(self)
+        self.settings_tabs = QtWidgets.QTabWidget()
+        outer_layout.addWidget(self.settings_tabs)
+        general_widget = QtWidgets.QWidget()
+        general_scroll = QtWidgets.QScrollArea()
+        general_scroll.setWidgetResizable(True)
+        general_scroll.setWidget(general_widget)
+        self.settings_tabs.addTab(general_scroll, "General")
+        layout = QtWidgets.QVBoxLayout(general_widget)
 
-        # Settings options
-        self.run_chk = QtWidgets.QCheckBox("Run at startup")
-        self.run_chk.setChecked(app.cfg.get("run_at_startup", True))
-        layout.addWidget(self.run_chk)
+        # Settings options. (No "Run at startup" toggle: there is no
+        # login-item implementation, and a dead checkbox that defaults
+        # on would be a false promise.)
+        self._pending_download_path = None
 
         self.notif_chk = QtWidgets.QCheckBox("Enable notifications by default")
         self.notif_chk.setChecked(app.cfg.get("notifications_default", True))
@@ -6971,6 +7707,14 @@ class SettingsDialog(QtWidgets.QDialog):
         self.sound_chk.setChecked(app.cfg.get("sound_notifications", True))
         self.sound_chk.setToolTip("Play unique sounds for different download types and events")
         layout.addWidget(self.sound_chk)
+
+        self.sys_notify_chk = QtWidgets.QCheckBox("System overlay notifications")
+        self.sys_notify_chk.setChecked(app.cfg.get("system_notifications", True))
+        self.sys_notify_chk.setToolTip(
+            "When Gatorrent is not the active window, show the "
+            "notification as an overlay on top of other windows "
+            "instead of the in-app popup. Never both at once.")
+        layout.addWidget(self.sys_notify_chk)
 
         self.trash_all_chk = QtWidgets.QCheckBox("Trash all file copies")
         self.trash_all_chk.setChecked(app.cfg.get("trash_all_copies", False))
@@ -6995,7 +7739,46 @@ class SettingsDialog(QtWidgets.QDialog):
         self.path_btn = QtWidgets.QPushButton("Change")
         self.path_btn.clicked.connect(self.select_download_folder)
         path_row.addWidget(self.path_btn)
+        self.path_lbl = QtWidgets.QLabel(
+            app.cfg.get("download_path", DEFAULT_DOWNLOADS))
+        self.path_lbl.setWordWrap(True)
+        path_row.addWidget(self.path_lbl)
         layout.addLayout(path_row)
+
+        # Pool feeding is inherent while using/downloading: there
+        # is no separate pre-opt-in seed gate. This Settings control
+        # is the limit/stop control the first-use disclosure points
+        # to. It is checked by default; unchecking stops pool
+        # feeding, and the cap below can only lower Gary's fixed
+        # 5 Mbps ceiling, never raise the model.
+        self.pool_chk = QtWidgets.QCheckBox(
+            "Feed the pool while using Gatorrent (uncheck to stop)")
+        self.pool_chk.setChecked(
+            app.cfg.get("pool_feeding_enabled", True) is not False)
+        self.pool_chk.setToolTip(
+            "There is no central server: users' live pooled "
+            "connections are the service, and your client links "
+            "into the pool with a contributional status (linked / "
+            "contributing). While downloading or using Gatorrent "
+            "it feeds the pool automatically, with a tiny constant live-connection flow (about "
+            "0.111111 Mbps; stream actually taken 0.002222 Mbps per linked client at the 2% siphon), while download/seeding connections may stack only up to 5 Mbps total (cap, not take), with a 2% siphon on measured transfer, and live presence "
+            "itself feeds egging/siphon within bounded daily "
+            "tiers. Peers you feed can see your public IP "
+            "address and listening port. First contact uses a "
+            "minimal bootstrap which sees your IP address. There "
+            "is no separate seeding opt-in. Lower the cap to "
+            "limit feeding, or uncheck to stop and unlink. "
+            "Takes effect on next launch.")
+        layout.addWidget(self.pool_chk)
+        pool_cap_row = QtWidgets.QHBoxLayout()
+        pool_cap_row.addWidget(QtWidgets.QLabel("Aggregate transfer cap, all download/seeding connections (Mbps):"))
+        self.pool_cap_spin = QtWidgets.QDoubleSpinBox()
+        self.pool_cap_spin.setRange(0.1, 5.0)
+        self.pool_cap_spin.setSingleStep(0.5)
+        self.pool_cap_spin.setValue(
+            min(5.0, max(0.1, float(app.cfg.get("pool_cap_mbps", 5.0)))))
+        pool_cap_row.addWidget(self.pool_cap_spin)
+        layout.addLayout(pool_cap_row)
 
         # YouTube download format with enhanced description
         youtube_row = QtWidgets.QHBoxLayout()
@@ -7101,6 +7884,66 @@ class SettingsDialog(QtWidgets.QDialog):
         egging_row.addStretch()
         layout.addLayout(egging_row)
 
+        # Updates: boot check + prompt authorizations (updater.py).
+        # Every choice here is recorded in cfg["authorizations"].
+        if UPDATER_AVAILABLE:
+            _up = _updater.updater_settings(app.cfg)
+            upd_group = QtWidgets.QGroupBox("Updates")
+            upd_layout = QtWidgets.QVBoxLayout(upd_group)
+            self.update_check_chk = QtWidgets.QCheckBox(
+                "Check for new releases when Gatorrent starts")
+            self.update_check_chk.setChecked(
+                bool(_up.get("check_on_startup", True)))
+            upd_layout.addWidget(self.update_check_chk)
+            mode_row = QtWidgets.QHBoxLayout()
+            mode_row.addWidget(QtWidgets.QLabel("When an update is found:"))
+            self.update_mode_combo = QtWidgets.QComboBox()
+            self.update_mode_combo.addItem("Ask me (panel pops up)",
+                                           _updater.PROMPT_ASK)
+            self.update_mode_combo.addItem(
+                "Download automatically (do not ask again)",
+                _updater.PROMPT_AUTO)
+            self.update_mode_combo.addItem(
+                "Do not ask again (no update prompts)",
+                _updater.PROMPT_NEVER)
+            _idx = self.update_mode_combo.findData(_up.get("prompt_mode"))
+            self.update_mode_combo.setCurrentIndex(max(0, _idx))
+            mode_row.addWidget(self.update_mode_combo)
+            upd_layout.addLayout(mode_row)
+            _status = _up.get("last_check_status") or "never checked"
+            _when = _up.get("last_check_at") or ""
+            _skipped = _up.get("skipped_version") or ""
+            self.update_status_lbl = QtWidgets.QLabel(
+                "Current version: %s · Last check: %s %s%s" % (
+                    _updater.current_version(), _status, _when,
+                    (" · Skipped: " + _skipped) if _skipped else ""))
+            self.update_status_lbl.setWordWrap(True)
+            self.update_status_lbl.setStyleSheet(
+                "font-size: 10px; color: #888; font-style: italic;")
+            upd_layout.addWidget(self.update_status_lbl)
+            upd_btn_row = QtWidgets.QHBoxLayout()
+            check_now_btn = QtWidgets.QPushButton("Check for updates now")
+            check_now_btn.clicked.connect(
+                lambda: self.app.check_for_updates(manual=True))
+            upd_btn_row.addWidget(check_now_btn)
+            reset_auth_btn = QtWidgets.QPushButton(
+                "Reset update authorizations")
+            reset_auth_btn.setToolTip(
+                "Back to asking every time; clears the skipped version "
+                "and any do-not-ask-again choice.")
+            reset_auth_btn.clicked.connect(self.reset_update_authorizations)
+            upd_btn_row.addWidget(reset_auth_btn)
+            upd_layout.addLayout(upd_btn_row)
+            layout.addWidget(upd_group)
+
+        # Security & Permissions tab (like Lucid's): what Gatorrent
+        # can access, what macOS controls, and the recorded
+        # authorization ledger.  Built after General so every
+        # existing control keeps its exact behaviour.
+        if SECURITY_SETTINGS_AVAILABLE:
+            self.settings_tabs.addTab(
+                self.build_security_tab(app), "🔒 Security")
+
         # Buttons
         buttons = QtWidgets.QHBoxLayout()
         save_btn = QtWidgets.QPushButton("Save")
@@ -7115,11 +7958,99 @@ class SettingsDialog(QtWidgets.QDialog):
         cancel_btn.clicked.connect(self.reject)
         buttons.addWidget(cancel_btn)
 
-        layout.addLayout(buttons)
+        outer_layout.addLayout(buttons)
 
     def select_download_folder(self):
-        folder = QtWidgets.QFileDialog.getExistingDirectory(self,"Select Download Folder", self.app.cfg.get("download_path",DEFAULT_DOWNLOADS))
-        if folder: self.app.cfg["download_path"]=folder
+        # Dialog-local until Save: Cancel must not keep the change.
+        folder = QtWidgets.QFileDialog.getExistingDirectory(
+            self, "Select Download Folder",
+            self._pending_download_path
+            or self.app.cfg.get("download_path", DEFAULT_DOWNLOADS))
+        if folder:
+            self._pending_download_path = folder
+            self.path_lbl.setText(folder + "  (applies on Save)")
+
+    # ---------- Security & Permissions tab ----------
+    def build_security_tab(self, app):
+        page = QtWidgets.QWidget()
+        page_layout = QtWidgets.QVBoxLayout(page)
+
+        intro = QtWidgets.QLabel(_security.identity_explanation())
+        intro.setWordWrap(True)
+        page_layout.addWidget(intro)
+
+        for row in _security.PERMISSION_ROWS:
+            group = QtWidgets.QGroupBox(row["title"])
+            gl = QtWidgets.QVBoxLayout(group)
+            why = QtWidgets.QLabel(row["why"])
+            why.setWordWrap(True)
+            gl.addWidget(why)
+            ctl = QtWidgets.QLabel("Controlled by: " + row["controlled_by"])
+            ctl.setWordWrap(True)
+            ctl.setStyleSheet("font-size: 10px; color: #888;")
+            gl.addWidget(ctl)
+            page_layout.addWidget(group)
+
+        self.security_status_lbl = QtWidgets.QLabel(
+            "Downloads folder: %s\nNot checked yet -- Gatorrent "
+            "does not probe the folder just to show status, because "
+            "probing is what triggers the macOS prompt. Click Check "
+            "when you want to verify or grant access."
+            % app.cfg.get("download_path", DEFAULT_DOWNLOADS))
+        self.security_status_lbl.setWordWrap(True)
+        page_layout.addWidget(self.security_status_lbl)
+
+        btn_row = QtWidgets.QHBoxLayout()
+        check_btn = QtWidgets.QPushButton("Check / request Downloads access")
+        check_btn.clicked.connect(self.check_downloads_access_clicked)
+        btn_row.addWidget(check_btn)
+        pick_btn = QtWidgets.QPushButton("Pick download folder…")
+        pick_btn.setToolTip(
+            "A folder you pick in the system dialog is access you "
+            "granted explicitly; it applies on Save, like General.")
+        pick_btn.clicked.connect(self.select_download_folder)
+        btn_row.addWidget(pick_btn)
+        if _security.is_macos():
+            privacy_btn = QtWidgets.QPushButton(
+                "Open macOS Privacy settings")
+            privacy_btn.clicked.connect(self.open_macos_privacy_settings)
+            btn_row.addWidget(privacy_btn)
+        page_layout.addLayout(btn_row)
+
+        ledger_group = QtWidgets.QGroupBox("Recorded authorizations")
+        ledger_layout = QtWidgets.QVBoxLayout(ledger_group)
+        self.security_ledger_lbl = QtWidgets.QLabel(
+            "\n".join(_security.authorization_lines(app.cfg)))
+        self.security_ledger_lbl.setWordWrap(True)
+        ledger_layout.addWidget(self.security_ledger_lbl)
+        page_layout.addWidget(ledger_group)
+        page_layout.addStretch()
+
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(page)
+        return scroll
+
+    def _refresh_security_ledger(self):
+        if hasattr(self, "security_ledger_lbl"):
+            self.security_ledger_lbl.setText(
+                "\n".join(_security.authorization_lines(self.app.cfg)))
+
+    def check_downloads_access_clicked(self):
+        path = (self._pending_download_path
+                or self.app.cfg.get("download_path", DEFAULT_DOWNLOADS))
+        ok, message = _security.check_downloads_access(path)
+        self.security_status_lbl.setText(message)
+        _security.record_authorization(
+            self.app.cfg, "downloads_folder",
+            "allowed" if ok else "denied_or_unavailable",
+            "security_tab_check")
+        save_config(self.app.cfg)
+        self._refresh_security_ledger()
+
+    def open_macos_privacy_settings(self):
+        QtGui.QDesktopServices.openUrl(
+            QtCore.QUrl(_security.MACOS_PRIVACY_FILES_URL))
 
     def update_siphon_percentage_display(self, value):
         """Update siphon percentage label when slider changes"""
@@ -7743,7 +8674,7 @@ class SettingsDialog(QtWidgets.QDialog):
         reboot_btn.clicked.connect(manual_system_reboot)
 
         # Set up timer for real-time speed updates
-        self.siphon_update_timer = QtCore.QTimer()
+        self.siphon_update_timer = QtCore.QTimer(self)
         self.siphon_update_timer.timeout.connect(lambda: self._update_siphon_speeds(app))
         self.siphon_update_timer.start(2000)  # Update every 2 seconds
 
@@ -7760,6 +8691,8 @@ class SettingsDialog(QtWidgets.QDialog):
 
     def _update_siphon_speeds(self, app):
         """Update real-time speed displays in siphon controls"""
+        if not self.isVisible():
+            return  # settings dialog hidden: no 2 s display work
         try:
             # Get current speeds from available sources
             new_speeds = {'download': 0.0, 'upload': 0.0}
@@ -7776,8 +8709,6 @@ class SettingsDialog(QtWidgets.QDialog):
                         new_speeds['download'] = ring_speeds.get('download', 0.0)
                         new_speeds['upload'] = ring_speeds.get('upload', 0.0)
                         ring_has_data = True
-                        log_event(f"[SPEED_DETECT] Ring speeds: ↓{new_speeds['download']:.2f} "
-                                  f"↑{new_speeds['upload']:.2f} Mbps")
                 except Exception as e:
                     log_event(f"[SPEED_DETECT] Failed to get speeds from ring: {e}")
 
@@ -7814,7 +8745,6 @@ class SettingsDialog(QtWidgets.QDialog):
                         peak_download_mbps = max(peak_download_mbps, instant_download_mbps)
                         peak_upload_mbps = max(peak_upload_mbps, instant_upload_mbps)
 
-                        log_event(f"[SPEED_DETECT] Whole-machine speeds (not torrent speed): ↓{instant_download_mbps:.2f} ↑{instant_upload_mbps:.2f} Mbps")
                 except Exception as e:
                     log_event(f"[SPEED_DETECT] Failed to get speeds from main window: {e}")
 
@@ -7823,8 +8753,6 @@ class SettingsDialog(QtWidgets.QDialog):
             # ("minimum for display") when idle. When nothing is measured
             # the display shows no data (0.0) instead of a fake number.
             if not ring_has_data:
-                if peak_download_mbps < 0.1 and peak_upload_mbps < 0.1:
-                    log_event("[SPEED_DETECT] No measured speed -- reporting no data (0.0 Mbps)")
                 new_speeds['download'] = peak_download_mbps
                 new_speeds['upload'] = peak_upload_mbps
 
@@ -7836,7 +8764,6 @@ class SettingsDialog(QtWidgets.QDialog):
                         new_speeds['download'] = consensus_stats.get('current_download_mbps', 0.0)
                     if new_speeds['upload'] == 0.0:
                         new_speeds['upload'] = consensus_stats.get('current_upload_mbps', 0.0)
-                    log_event(f"[SPEED_DETECT] Got speeds from consensus: ↓{new_speeds['download']:.2f} ↑{new_speeds['upload']:.2f} Mbps")
                 except Exception as e:
                     log_event(f"[SPEED_DETECT] Failed to get speeds from consensus: {e}")
 
@@ -7848,7 +8775,6 @@ class SettingsDialog(QtWidgets.QDialog):
                         new_speeds['download'] = network_stats.get('download_mbps', 0.0)
                     if new_speeds['upload'] == 0.0:
                         new_speeds['upload'] = network_stats.get('upload_mbps', 0.0)
-                    log_event(f"[SPEED_DETECT] Got speeds from network monitor: ↓{new_speeds['download']:.2f} ↑{new_speeds['upload']:.2f} Mbps")
                 except Exception as e:
                     log_event(f"[SPEED_DETECT] Failed to get speeds from network monitor: {e}")
 
@@ -7928,9 +8854,6 @@ class SettingsDialog(QtWidgets.QDialog):
                         f"Session Contributions: 🦕 {self._format_bytes(session_dino_contributed)} | 🐊 {self._format_bytes(session_croc_contributed)}"
                     )
 
-                    # Log synchronization verification (debug level)
-                    if session_dino_contributed > 0 or session_croc_contributed > 0:
-                        log_event(f"[SIPHON_SYNC] Settings session contributions MATCH Live Network Status: DINO {self._format_bytes(session_dino_contributed)}, CROC {self._format_bytes(session_croc_contributed)}")
                 except Exception as e:
                     log_event(f"[ERROR] Failed to update session stats: {e}")
 
@@ -7953,7 +8876,11 @@ class SettingsDialog(QtWidgets.QDialog):
 
             if main_window:
                 # Look for download items in the UI
-                download_items = main_window.findChildren(QtWidgets.QWidget)
+                # Item list, not findChildren over the whole window
+                # (~15 widgets/item walked twice per 2 s tick).
+                download_items = (main_window.get_all_torrent_items()
+                                  if hasattr(main_window, 'get_all_torrent_items')
+                                  else main_window.findChildren(QtWidgets.QWidget))
 
                 for widget in download_items:
                     # Check if this is a download item widget
@@ -7971,7 +8898,6 @@ class SettingsDialog(QtWidgets.QDialog):
                                     if handle and handle.is_valid():
                                         status = handle.status()
                                         total_size = status.total_wanted
-                                        log_event(f"[SIZE_CALC] {download_name[:20]}...: {total_size / (1024*1024):.1f} MB from torrent")
                                 except Exception:
                                     pass
 
@@ -7985,11 +8911,10 @@ class SettingsDialog(QtWidgets.QDialog):
                                         total_size = duration * 128 * 1024 // 8  # 128kbps MP3
                                     else:
                                         total_size = duration * 2 * 1024 * 1024  # 2MB per minute for video
-                                    log_event(f"[SIZE_CALC] {download_name[:20]}...: {total_size / (1024*1024):.1f} MB estimated")
                                 else:
-                                    # Default size estimate for unknown downloads
-                                    total_size = 100 * 1024 * 1024  # 100MB default
-                                    log_event(f"[SIZE_CALC] {download_name[:20]}...: {total_size / (1024*1024):.1f} MB default")
+                                    # Unknown size stays unknown; never
+                                    # invent bytes for egging allocation.
+                                    total_size = 0
 
                             if total_size > 0:
                                 download_sizes[download_id] = total_size
@@ -8004,29 +8929,15 @@ class SettingsDialog(QtWidgets.QDialog):
                     log_event(f"[DEBUG] Siphon manager has {len(active_siphons)} active downloads")
                     for siphon_id, siphon_info in active_siphons.items():
                         if siphon_id not in download_sizes:
-                            # Estimate size for siphoned downloads
-                            estimated_size = 500 * 1024 * 1024  # 500MB default for active siphons
-                            download_sizes[siphon_id] = estimated_size
-                            log_event(f"[SIZE_CALC] Siphon {siphon_id[:20]}...: {estimated_size / (1024*1024):.1f} MB from siphon manager")
+                            # Only measured bytes count. A siphon with
+                            # no measured size contributes no allocation.
+                            measured = int((siphon_info or {}).get('bytes_downloaded', 0) or 0) if isinstance(siphon_info, dict) else 0
+                            if measured > 0:
+                                download_sizes[siphon_id] = measured
                 except Exception as e:
                     log_event(f"[ERROR] Failed to check siphon manager downloads: {e}")
 
-            # If we still don't have any downloads, create some dummy ones for testing
-            if len(download_sizes) == 0:
-                log_event(f"[DEBUG] No downloads found, checking for active UI items...")
-
-                # Look for any visible download items in the UI more broadly
-                if main_window:
-                    all_widgets = main_window.findChildren(QtWidgets.QWidget)
-                    log_event(f"[DEBUG] Found {len(all_widgets)} total widgets in main window")
-
-                    for widget in all_widgets:
-                        widget_name = widget.__class__.__name__
-                        if 'download' in widget_name.lower() or hasattr(widget, 'download_info') or hasattr(widget, 'download'):
-                            dummy_id = f"widget_{id(widget)}"
-                            download_sizes[dummy_id] = 200 * 1024 * 1024  # 200MB default
-                            log_event(f"[DEBUG] Found potential download widget: {widget_name} -> {dummy_id}")
-
+            # No measured downloads means an empty distribution.
             log_event(f"[SIZE_CALC] Found {len(download_sizes)} downloads with total sizes calculated")
 
         except Exception as e:
@@ -8110,7 +9021,6 @@ class SettingsDialog(QtWidgets.QDialog):
                     hash_power_contribution = (size / (1024 * 1024 * 1024)) * 2.5  # 2.5 TH/s per GB
                     total_hash_power += hash_power_contribution
 
-                    log_event(f"[EGGING_POWER] Added {download_id[:20]}...: {size / (1024*1024):.1f} MB, {hash_power_contribution:.2f} TH/s")
 
             # Add to luck-driven power pool for redistribution
             app.luck_power_pool['total_pooled_power'] += remaining_power_for_downloads
@@ -8453,19 +9363,20 @@ class SettingsDialog(QtWidgets.QDialog):
                 except Exception as e:
                     log_event(f"[CONSENSUS_PING] Failed to broadcast to consensus system: {e}")
 
-            # Try to send to VPS server
+            # Try to send to VPS server -- off the GUI thread: this
+            # blocking POST (timeout=3) ran inside the 2 s siphon tick.
             if hasattr(app, 'vps_client_integration') and app.vps_client_integration:
-                try:
-                    import requests
-                    response = requests.post(
-                        "http://localhost:8080/api/consensus_board_update",
-                        json=ping_data,
-                        timeout=3
-                    )
-                    if response.status_code == 200:
-                        log_event(f"[VPS_PING] Successfully pinged VPS server with board update")
-                except Exception as e:
-                    log_event(f"[VPS_PING] Failed to ping VPS server: {e}")
+                def _post_board(_data=dict(ping_data)):
+                    try:
+                        import requests
+                        response = requests.post(
+                            "http://localhost:8080/api/consensus_board_update",
+                            json=_data, timeout=3)
+                        if response.status_code == 200:
+                            log_event("[VPS_PING] Successfully pinged VPS server with board update")
+                    except Exception as e:
+                        log_event(f"[VPS_PING] Failed to ping VPS server: {e}")
+                threading.Thread(target=_post_board, daemon=True).start()
 
             # Store ping locally for other clients
             if not hasattr(app, 'board_update_pings'):
@@ -8809,8 +9720,28 @@ class SettingsDialog(QtWidgets.QDialog):
             log_event(f"[ERROR] Failed to handle download trash action: {e}")
 
     def supply_egging_power_to_server(self, app, distribution):
-        """Supply egging power to server for hash redistribution with consensus tracking"""
+        """Supply egging power to server for hash redistribution with consensus tracking.
+
+        Perf: throttled + backgrounded + backed off. This used to run on
+        the GUI thread every 2 s siphon tick, ending in a blocking
+        requests.post("http://localhost:8080/...", timeout=5) -- with
+        nothing on :8080 that is a refused connection + log spam every
+        2 s forever, and if anything ever accepts :8080 and stalls it
+        is a 5 s UI freeze every 2 s (permanent lockup). Now: at most
+        one supply per 30 s, the POST runs on a daemon thread (one in
+        flight), and failures back off 30 s -> 300 s. The local
+        consensus record still happens on the calling thread, and a
+        failure is still logged (once per attempt, not per tick), so
+        real errors are not hidden. State lives on `app` so it
+        survives the settings dialog closing/reopening.
+        """
         try:
+            now = time.time()
+            if now < getattr(app, '_supply_next_time', 0.0):
+                return getattr(app, '_supply_last_success', False)
+            if getattr(app, '_supply_inflight', False):
+                return getattr(app, '_supply_last_success', False)
+            app._supply_next_time = now + getattr(app, '_supply_backoff_s', 30.0)
             if not distribution:
                 log_event(f"[EGGING_SERVER] No distribution data to supply to server")
                 return False
@@ -8866,15 +9797,29 @@ class SettingsDialog(QtWidgets.QDialog):
             if len(app.egging_power_supplies) > 100:
                 app.egging_power_supplies = app.egging_power_supplies[-100:]
 
-            # Try to send to actual server if available
-            success = self._send_power_to_consensus_server(app, server_supply_data)
-
-            # Record in consensus for reward distribution
+            # Record in consensus for reward distribution (local, cheap)
             self._record_power_supply_in_consensus(app, server_supply_data)
 
-            log_event(f"[EGGING_SERVER] Supplied {total_supplied_mbps:.2f} Mbps ({total_hash_power:.2f} TH/s) from {len(distribution)} downloads, hash: {supply_session_hash}")
-
-            return success
+            # Send to the server on a daemon thread: the POST (timeout
+            # 5 s to an usually-absent localhost:8080) must never block
+            # the GUI thread. Result + backoff land on `app`.
+            app._supply_inflight = True
+            def _send():
+                try:
+                    ok = self._send_power_to_consensus_server(app, server_supply_data)
+                except Exception:
+                    ok = False
+                app._supply_inflight = False
+                app._supply_last_success = ok
+                if ok:
+                    app._supply_backoff_s = 30.0
+                    log_event(f"[EGGING_SERVER] Supplied {total_supplied_mbps:.2f} Mbps ({total_hash_power:.2f} TH/s) from {len(distribution)} downloads, hash: {supply_session_hash}")
+                else:
+                    app._supply_backoff_s = min(
+                        getattr(app, '_supply_backoff_s', 30.0) * 2.0, 300.0)
+                    app._supply_next_time = time.time() + app._supply_backoff_s
+            threading.Thread(target=_send, daemon=True).start()
+            return getattr(app, '_supply_last_success', False)
 
         except Exception as e:
             log_event(f"[ERROR] Failed to supply egging power to server: {e}")
@@ -9187,6 +10132,12 @@ class SettingsDialog(QtWidgets.QDialog):
                 'timestamp': consensus_egg_record['timestamp']
             })
 
+            if len(pool['pending_distributions']) > 5000:
+                # Hard bound: distribution triggers at 50, so 5000
+                # pending means distribution is failing; drop oldest
+                # rather than grow without limit.
+                del pool['pending_distributions'][:-5000]
+                log_event('[REWARD_POOL] Pending distributions capped at 5000')
             # Trigger distribution if pool is large enough or time-based
             current_time = time.time()
             time_since_last = current_time - pool['last_distribution']
@@ -9313,9 +10264,10 @@ class SettingsDialog(QtWidgets.QDialog):
                 if client_key_id in client_keys:
                     client_key = client_keys[client_key_id]
                     if hasattr(client_key, 'wallet_address') and client_key.wallet_address:
-                        # Try automatic payout (placeholder for actual blockchain integration)
-                        log_event(f"[AUTO_PAYOUT] Would pay out rewards for {client_id} to wallet {client_key.wallet_address[:10]}...")
-                        # TODO: Implement actual blockchain payout
+                        # No blockchain payout exists yet (Pi model:
+                        # in-platform credit first). Log honestly and
+                        # move nothing.
+                        log_event(f"[AUTO_PAYOUT] Payout not available yet; in-platform credit retained for {client_id}")
 
         except Exception as e:
             log_event(f"[ERROR] Failed automatic payout attempt: {e}")
@@ -9334,10 +10286,15 @@ class SettingsDialog(QtWidgets.QDialog):
             main_window = app.main_window if hasattr(app, 'main_window') else app if hasattr(app, 'downloads_list') else self
             download_widgets = []
 
-            # Method 1: Find download widgets by class name and attributes
-            for widget in main_window.findChildren(QtWidgets.QWidget):
-                if hasattr(widget, 'download') and hasattr(widget, 'update_egging_status'):
-                    download_widgets.append(widget)
+            # Perf: O(download items) list walk, not findChildren()
+            # over every widget in the window (2 s siphon tick).
+            if hasattr(app, 'get_all_torrent_items'):
+                download_widgets = [w for w in app.get_all_torrent_items()
+                                    if hasattr(w, 'update_egging_status')]
+            else:
+                for widget in main_window.findChildren(QtWidgets.QWidget):
+                    if hasattr(widget, 'download') and hasattr(widget, 'update_egging_status'):
+                        download_widgets.append(widget)
 
             # Update each download widget with its egging allocation
             for download_widget in download_widgets:
@@ -9398,7 +10355,7 @@ class SettingsDialog(QtWidgets.QDialog):
                 if hasattr(main_window, 'update'):
                     main_window.update()
                 if hasattr(main_window, 'repaint'):
-                    main_window.repaint()
+                    main_window.update()
             except Exception as e:
                 log_event(f"[EGGING_ALLOCATION] Could not force UI refresh: {e}")
 
@@ -9545,10 +10502,6 @@ class SettingsDialog(QtWidgets.QDialog):
                     app.current_siphon_distribution['server_supply_success'] = server_supply_success
                     app.current_siphon_distribution['last_server_supply'] = time.time()
 
-                    if server_supply_success:
-                        log_event(f"[REAL_TIME_EGGING] Successfully supplied egging power to server for redistribution")
-                    else:
-                        log_event(f"[REAL_TIME_EGGING] Failed to supply power to server, stored locally for sync")
 
                 except Exception as e:
                     log_event(f"[ERROR] Failed to supply egging power to server: {e}")
@@ -9556,7 +10509,6 @@ class SettingsDialog(QtWidgets.QDialog):
             # Trigger individual download allocation updates
             self._update_all_download_egging_allocations(app, download_distribution)
 
-            log_event(f"[SIPHON_STORAGE] Updated distribution: CROC {croc_siphon_mbps:.2f} Mbps download, DINO {dino_siphon_mbps:.2f} Mbps upload, {len(download_distribution)} items")
 
         except Exception as e:
             log_event(f"[ERROR] Failed to store proportional distribution: {e}")
@@ -9674,7 +10626,7 @@ class SettingsDialog(QtWidgets.QDialog):
                 if hasattr(main_window, 'update'):
                     main_window.update()
                 if hasattr(main_window, 'repaint'):
-                    main_window.repaint()
+                    main_window.update()
             except Exception as e:
                 log_event(f"[SIPHON_UPDATE] Could not force UI refresh: {e}")
 
@@ -9823,8 +10775,10 @@ class SettingsDialog(QtWidgets.QDialog):
             try:
                 if os.path.exists(p):
                     # Read log content before deletion for trash
-                    with open(p, 'r') as f:
-                        content = f.read()
+                    with open(p, 'rb') as f:
+                        f.seek(0, os.SEEK_END); _sz=f.tell()
+                        f.seek(max(0, _sz-262144))
+                        content = f.read(262144).decode('utf-8', 'replace')
                     if content.strip():  # Only add non-empty logs
                         log_entry = {
                             "name": f"Log: {fn}",
@@ -9841,6 +10795,7 @@ class SettingsDialog(QtWidgets.QDialog):
         # Add cleared logs to trash
         if cleared_logs:
             self.app.trash_list.extend(cleared_logs)
+            del self.app.trash_list[:-500]  # trash cap
             log_event(f"[ACTION] {len(cleared_logs)} logs moved to trash")
         else:
             log_event("[ACTION] No logs to clear")
@@ -9849,10 +10804,18 @@ class SettingsDialog(QtWidgets.QDialog):
 
     # ---------------- Recovery Phrase Management (per Client ID) ----------------
     def _recovery_store_path(self):
-        try:
-            return os.path.join(os.path.dirname(__file__), "client_recovery_phrases.json")
-        except Exception:
-            return "client_recovery_phrases.json"
+        # Secrets live in the app data dir, never beside the
+        # executable (packaging hazard + bundle write failure).
+        os.makedirs(DATA_DIR, exist_ok=True)
+        path = os.path.join(DATA_DIR, "client_recovery_phrases.json")
+        legacy = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "client_recovery_phrases.json")
+        if not os.path.exists(path) and os.path.exists(legacy):
+            try:
+                os.replace(legacy, path)  # move once, never copy
+            except OSError:
+                pass
+        return path
 
     def _load_recovery_store(self):
         try:
@@ -11136,8 +12099,16 @@ class SettingsDialog(QtWidgets.QDialog):
             status = self.premium_system.get_subscription_status()
             is_premium = (status.get("is_premium") and status.get("current_tier") == "premium")
 
-        # Get DINO balance (would normally come from wallet)
-        dino_balance = 50.0  # Mock value - would integrate with wallet system
+        # Real in-platform DINO balance only; no balance means zero,
+        # never a fictional amount for bonus calculations.
+        dino_balance = 0.0
+        ledger = getattr(self, 'earning_ledger', None)
+        if ledger is not None:
+            try:
+                totals = ledger.totals() if hasattr(ledger, 'totals') else {}
+                dino_balance = float(totals.get('dino', 0.0) or 0.0)
+            except Exception:
+                dino_balance = 0.0
 
         # Process with node system
         result = self.node_system.process_egg_with_node_bonus(
@@ -11187,7 +12158,7 @@ class SettingsDialog(QtWidgets.QDialog):
             self.status(f"{emoji} FOUND EGG #{discovery_number}! {egg_type} - {gat_reward:.4f} GAT!", color)
 
             # System notification if enabled
-            if self.cfg.get("notifications_default", True):
+            if getattr(self, "notifications_enabled", True):
                 self.notify_system_event(
                     f"EGG_DISCOVERY_{rarity.upper()}",
                     title,
@@ -11275,15 +12246,62 @@ class SettingsDialog(QtWidgets.QDialog):
             if hasattr(self, 'premium_btn'):
                 self.premium_btn.setText("💎 Premium (Error)")
 
+    def reset_update_authorizations(self):
+        if not UPDATER_AVAILABLE:
+            return
+        _up = _updater.updater_settings(self.app.cfg)
+        _up["skipped_version"] = ""
+        _updater.set_prompt_mode(self.app.cfg, _updater.PROMPT_ASK,
+                                 source="settings_reset")
+        _updater.set_check_on_startup(self.app.cfg, True,
+                                      source="settings_reset")
+        save_config(self.app.cfg)
+        self.update_check_chk.setChecked(True)
+        self.update_mode_combo.setCurrentIndex(0)
+        self.update_status_lbl.setText(
+            "Update authorizations reset: Gatorrent will ask again.")
+
     def save(self):
-        self.app.cfg["run_at_startup"]=self.run_chk.isChecked()
+        self.app.cfg["run_at_startup"]=False
+        if getattr(self, "_pending_download_path", None):
+            self.app.cfg["download_path"]=self._pending_download_path
+            if SECURITY_SETTINGS_AVAILABLE:
+                _security.record_authorization(
+                    self.app.cfg, "download_folder_pick",
+                    self._pending_download_path, "settings_folder_picker")
+        self.app.cfg["pool_feeding_enabled"]=self.pool_chk.isChecked()
+        # Legacy pre-opt-in gate keys are retired; drop them so no
+        # stale config can reintroduce a seed opt-in step.
+        self.app.cfg.pop("pool_opt_in", None)
+        self.app.cfg.pop("pool_peer_serving_consent", None)
+        self.app.cfg["pool_cap_mbps"]=float(self.pool_cap_spin.value())
         self.app.cfg["notifications_default"]=self.notif_chk.isChecked()
         self.app.cfg["sound_notifications"]=self.sound_chk.isChecked()
+        if hasattr(self, "sys_notify_chk"):
+            self.app.cfg["system_notifications"]=self.sys_notify_chk.isChecked()
+        # Apply live: previously these only took effect after a
+        # restart, so turning notifications off in Settings left
+        # popups running (and the bell disagreed with Settings).
+        if hasattr(self.app, "apply_notification_settings"):
+            self.app.apply_notification_settings()
         self.app.cfg["trash_all_copies"]=self.trash_all_chk.isChecked()
         self.app.cfg["theme"]=self.theme_combo.currentText()
         self.app.cfg["seeding_default"]=self.seed_default_chk.isChecked()
         self.app.cfg["youtube_format"]=self.youtube_format_combo.currentText()
         self.app.cfg["convert_to_wav"]=self.wav_convert_chk.isChecked()
+
+        # Updater authorizations: record only real changes, with source.
+        if UPDATER_AVAILABLE and hasattr(self, "update_check_chk"):
+            _up = _updater.updater_settings(self.app.cfg)
+            if bool(_up.get("check_on_startup", True)) != \
+                    self.update_check_chk.isChecked():
+                _updater.set_check_on_startup(
+                    self.app.cfg, self.update_check_chk.isChecked(),
+                    source="settings")
+            _mode = self.update_mode_combo.currentData()
+            if _mode and _mode != _up.get("prompt_mode"):
+                _updater.set_prompt_mode(self.app.cfg, _mode,
+                                         source="settings")
 
         # Apply egging siphon settings if available
         if hasattr(self, 'siphon_percentage_slider') and hasattr(self.app, 'egging_siphon_manager') and self.app.egging_siphon_manager:
@@ -11433,9 +12451,9 @@ class TrashDialog(QtWidgets.QDialog):
         logs_layout.addLayout(logs_button_layout)
 
         # Auto-refresh timer
-        self.auto_refresh_timer = QtCore.QTimer()
+        self.auto_refresh_timer = QtCore.QTimer(self)
         self.auto_refresh_timer.timeout.connect(self.refresh_logs)
-        self.auto_refresh_timer.start(2000)  # Refresh every 2 seconds
+        self.auto_refresh_timer.start(5000)  # visible-only, 5 s
 
         # Initial log load
         self.refresh_logs()
@@ -11512,9 +12530,9 @@ class TrashDialog(QtWidgets.QDialog):
         egging_logs_layout.addLayout(egging_logs_button_layout)
 
         # Auto-refresh timer for egging logs
-        self.auto_refresh_egging_timer = QtCore.QTimer()
+        self.auto_refresh_egging_timer = QtCore.QTimer(self)
         self.auto_refresh_egging_timer.timeout.connect(self.refresh_egging_logs)
-        self.auto_refresh_egging_timer.start(3000)  # Refresh every 3 seconds
+        self.auto_refresh_egging_timer.start(5000)  # visible-only, 5 s
 
         # Initial egging log load
         self.refresh_egging_logs()
@@ -11523,6 +12541,8 @@ class TrashDialog(QtWidgets.QDialog):
 
     def refresh_egging_logs(self):
         """Refresh egging-specific log entries using EggingLogger"""
+        if not self.isVisible():
+            return
         try:
             # First try to get logs from dedicated egging logger
             egging_lines = []
@@ -11545,8 +12565,9 @@ class TrashDialog(QtWidgets.QDialog):
 
             # Fallback to main log file if egging logger not available
             if not egging_lines and LOG_FILE and os.path.exists(LOG_FILE):
-                with open(LOG_FILE, 'r') as f:
-                    lines = f.readlines()
+                # Perf: tail only (was readlines() of the whole session
+                # log -- up to the 10 MB rotation cap -- every 3 s).
+                lines = _read_log_tail(LOG_FILE)
 
                 # Filter for egging-related log entries
                 egging_keywords = [
@@ -11563,10 +12584,12 @@ class TrashDialog(QtWidgets.QDialog):
                 egging_lines = egging_lines[-500:] if len(egging_lines) > 500 else egging_lines
 
             if hasattr(self, 'egging_logs_text_area'):
-                if egging_lines:
-                    self.egging_logs_text_area.setPlainText(''.join(egging_lines))
-                else:
-                    self.egging_logs_text_area.setPlainText("🥚 No egging activity yet. Start siphoning to see eggs being produced and sent to server!")
+                _text = (''.join(egging_lines) if egging_lines else
+                         "🥚 No egging activity yet. Start siphoning to see eggs being produced and sent to server!")
+                if _text == getattr(self, '_egging_logs_last_text', None):
+                    return
+                self._egging_logs_last_text = _text
+                self.egging_logs_text_area.setPlainText(_text)
 
                 # Scroll to bottom
                 cursor = self.egging_logs_text_area.textCursor()
@@ -11581,7 +12604,7 @@ class TrashDialog(QtWidgets.QDialog):
         """Toggle auto-refresh for egging logs"""
         if hasattr(self, 'auto_refresh_egging_timer'):
             if state == 2:  # Checked
-                self.auto_refresh_egging_timer.start(3000)
+                self.auto_refresh_egging_timer.start(5000)
             else:
                 self.auto_refresh_egging_timer.stop()
 
@@ -11917,7 +12940,10 @@ class TrashDialog(QtWidgets.QDialog):
 
     def open_paypal_link(self):
         """Open PayPal donation link"""
-        paypal_link = self.app.cfg.get("paypal_link", "https://paypal.com")
+        paypal_link = (self.app.cfg.get("paypal_link", "") or "").strip()
+        if not paypal_link.startswith("https://"):
+            QtWidgets.QMessageBox.information(self, "PayPal", "No PayPal donation link is configured in this build.")
+            return
         QtGui.QDesktopServices.openUrl(QtCore.QUrl(paypal_link))
         log_event(f"[PAYPAL] Opened PayPal donation link: {paypal_link}")
 
@@ -12006,8 +13032,28 @@ class TrashDialog(QtWidgets.QDialog):
         the displayed tail, which is what the user sees. Timed for the
         [HEALTH] line (self._refresh_logs_last_ms).
         """
+        if not self.isVisible():
+            return
         _t0 = time.perf_counter()
         try:
+            # Perf: unchanged-skip. The 2 s auto-refresh used to re-read
+            # three 200 KB tails and setPlainText 1,000 lines even when
+            # nothing had been logged. A stat signature (size+mtime per
+            # session log, trash/session counts) costs microseconds;
+            # identical signature = identical display, skip the work.
+            _sig = []
+            for _lf in ("session_1.log", "session_2.log", "session_3.log"):
+                try:
+                    _st = os.stat(os.path.join(LOGS_DIR, _lf))
+                    _sig.append((_st.st_size, _st.st_mtime_ns))
+                except OSError:
+                    _sig.append(None)
+            _sig.append(len(getattr(self.app, '_session_logs', []) or []))
+            _sig.append(len(getattr(self.app, 'trash_list', []) or []))
+            _sig = tuple(_sig)
+            if _sig == getattr(self, '_refresh_logs_sig', None):
+                return
+            self._refresh_logs_sig = _sig
             # Collect all logs from current session and log files
             all_logs = []
 
@@ -12144,8 +13190,8 @@ class TrashDialog(QtWidgets.QDialog):
 
             if item_type == "log":
                 # Restore log file
-                log_filename = item.get("magnet", "").replace("log_file:", "")
-                if log_filename:
+                log_filename = os.path.basename(item.get("magnet", "").replace("log_file:", ""))
+                if log_filename and log_filename in ("session_1.log","session_2.log","session_3.log"):
                     log_path = os.path.join(LOGS_DIR, log_filename)
                     try:
                         with open(log_path, "w") as f:
@@ -12296,7 +13342,13 @@ class TrashDialog(QtWidgets.QDialog):
             filename_lower = filename.lower()
 
             # Search in base path and all subdirectories
+            _scanned = 0
             for root, dirs, files in os.walk(base_path):
+                dirs[:] = [d for d in dirs
+                           if not os.path.islink(os.path.join(root, d))]
+                _scanned += len(dirs) + len(files)
+                if _scanned > 100000 or len(duplicates) >= 100:
+                    break
                 # Check directories
                 for dir_name in dirs:
                     if dir_name.lower() == filename_lower:
@@ -12320,24 +13372,14 @@ class TrashDialog(QtWidgets.QDialog):
             return []
 
     def _is_unsafe_path(self, path):
-        """Check if a path is unsafe to delete"""
-        unsafe_paths = [
-            os.path.expanduser("~/Desktop"),
-            os.path.expanduser("~/Documents"),
-            os.path.expanduser("~/"),
-            "/",
-            "/Users",
-            "/System",
-            "/Applications",
-            "/Library"
-        ]
-
-        # Check if path starts with any unsafe path
-        abs_path = os.path.abspath(path)
-        for unsafe in unsafe_paths:
-            if abs_path.startswith(os.path.abspath(unsafe)):
-                return True
-        return False
+        """Unsafe = system root/home itself, or outside download path."""
+        abs_path = os.path.realpath(path)
+        roots = [os.path.expanduser("~"), "/", "/Users", "/System",
+                 "/Applications", "/Library"]
+        if abs_path in [os.path.realpath(r) for r in roots]:
+            return True
+        base = os.path.realpath(self.app.cfg.get("download_path", DEFAULT_DOWNLOADS))
+        return os.path.commonpath([abs_path, base]) != base or abs_path == base
 
     def _delete_torrent_files(self, item):
         """Safely delete actual files from disk for torrents and media downloads"""
@@ -12384,21 +13426,6 @@ class TrashDialog(QtWidgets.QDialog):
                             target_path = possible_path
                             log_event(f"[DELETE] Found media folder at: {target_path}")
                             break
-                    else:
-                        # Still not found - try scanning the directory for similar names
-                        log_event(f"[DELETE] Scanning {base_path} for similar folder names...")
-                        try:
-                            for entry in os.listdir(base_path):
-                                entry_path = os.path.join(base_path, entry)
-                                if os.path.isdir(entry_path):
-                                    # Check if folder name contains the item name (case-insensitive)
-                                    if item_name.lower() in entry.lower() or entry.lower() in item_name.lower():
-                                        target_path = entry_path
-                                        log_event(f"[DELETE] Found similar folder: {entry} -> {target_path}")
-                                        break
-                        except Exception as e:
-                            log_event(f"[DELETE] Error scanning directory: {e}")
-
             log_event(f"[DELETE] Final target path for deletion: {target_path}")
             log_event(f"[DELETE] Path exists check: {os.path.exists(target_path)}")
             if os.path.exists(target_path):
@@ -12548,6 +13575,11 @@ class GatorrentApp(QtWidgets.QWidget):
     # reports back through this signal (Qt queues it to the GUI thread),
     # so the UI thread never blocks on a network call.
     server_status_ready = QtCore.pyqtSignal(str, str, str)
+    # Updater: background check/download report back on the GUI thread.
+    update_check_ready = QtCore.pyqtSignal(object, bool)
+    update_download_ready = QtCore.pyqtSignal(object)
+    # Media-info extraction (yt-dlp, up to 45 s) off the GUI thread.
+    media_info_ready = QtCore.pyqtSignal(object)
 
     def __init__(self):
         super().__init__()
@@ -12567,7 +13599,21 @@ class GatorrentApp(QtWidgets.QWidget):
 
         # Load trash from config
         self.trash_list = self.cfg.get("trash", [])
+        # Notification state, initialised before the UI builds so an
+        # early event can never hit a missing attribute. One master
+        # switch (notifications_default / the bell); sound and the
+        # system overlay are separate sub-switches under it.
         self.notifications_enabled = self.cfg.get("notifications_default", True)
+        self.system_notifications_enabled = self.cfg.get("system_notifications", True)
+        self.notification_queue = []
+        self.active_notification = None
+        self._notification_timer = None
+        self._system_overlays = []
+        self.folder_changes_log = []
+        self._folder_changes_total = 0
+        self._folder_changes_seen = 0
+        self._folder_changes_total = 0
+        self._notifications_dialog = None
         self.setWindowTitle(APP_TITLE)
         self.resize(2000, 700)  # Double width for split view
 
@@ -12730,17 +13776,17 @@ class GatorrentApp(QtWidgets.QWidget):
             # The integration thread only publishes snapshots; this timer
             # applies them to the labels (no Qt calls from that thread).
             self._last_pobw_balances_gen = -1
-            self.pobw_balances_timer = QtCore.QTimer()
+            self.pobw_balances_timer = QtCore.QTimer(self)
             self.pobw_balances_timer.timeout.connect(self.poll_pobw_balances)
-            self.pobw_balances_timer.start(2000)
+            self.pobw_balances_timer.start(5000)  # label poll; 5 s is plenty
             # R4: serialised egging command queue. Worker threads enqueue
             # subsystem calls; this 100 ms timer drains them on the GUI
             # thread, which owns the egging/client-key/state subsystems
             # while a command runs.
             self.egging_command_queue = BoundedQueue(EGGING_COMMAND_QUEUE_CAP, "egging_commands")
-            self._egging_command_timer = QtCore.QTimer()
+            self._egging_command_timer = QtCore.QTimer(self)
             self._egging_command_timer.timeout.connect(self._drain_egging_commands)
-            self._egging_command_timer.start(100)
+            self._egging_command_timer.start(1000)  # adaptive: 1 s idle, 100 ms with backlog
         else:
             self.pobw_integration = None
             log_event("[WARNING] POBW consensus integration not available")
@@ -12866,6 +13912,13 @@ class GatorrentApp(QtWidgets.QWidget):
 
         # Main horizontal split layout
         main_splitter = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
+        # Browser half can be minimized to nothing (drag the divider to
+        # the right edge, or use the toggle buttons) and restored.
+        main_splitter.setChildrenCollapsible(True)
+        self.main_splitter = main_splitter
+        self._browser_pane_sizes = None
+        self._browser_minimized_shrink = 0
+        self._browser_was_maximized = False
         self.setLayout(QtWidgets.QHBoxLayout())
         self.layout().addWidget(main_splitter)
 
@@ -12883,17 +13936,42 @@ class GatorrentApp(QtWidgets.QWidget):
         # Row 1: Settings + Premium + Browser + Donate
         row1 = QtWidgets.QHBoxLayout()
         self.settings_btn = QtWidgets.QPushButton("Settings")
+        self.settings_btn.setObjectName("SettingsButton")
         self.settings_btn.clicked.connect(self.open_settings)
         row1.addWidget(self.settings_btn, 1)
 
+        # Tutorial button (Phase 1 onboarding: written tutorial) —
+        # magnifying-glass icon button, like the ▶/💎/🔗/💰 neighbours.
+        self.tutorial_btn = QtWidgets.QPushButton("🔍")
+        self.tutorial_btn.setObjectName("TutorialButton")
+        self.tutorial_btn.setFixedWidth(48)
+        self.tutorial_btn.setAccessibleName("Tutorial")
+        self.tutorial_btn.setToolTip("Tutorial — open the Gatorrent tutorial, from first open to your first download")
+        self.tutorial_btn.clicked.connect(self.open_tutorial)
+        row1.addWidget(self.tutorial_btn, 0)
+
+        # Guided tour button (green ▶, Phase 1 onboarding: action tour)
+        self.tour_btn = QtWidgets.QPushButton("▶")
+        self.tour_btn.setObjectName("TourButton")
+        self.tour_btn.setFixedWidth(48)
+        self.tour_btn.setToolTip("Start the guided action tour")
+        self.tour_btn.setStyleSheet(
+            "QPushButton { background-color: #2e7d32; color: white; font-weight: bold; }"
+            "QPushButton:hover { background-color: #388e3c; }"
+        )
+        self.tour_btn.clicked.connect(self.start_action_tour)
+        row1.addWidget(self.tour_btn, 0)
+
         # Premium button
         self.premium_btn = QtWidgets.QPushButton("💎 Premium")
+        self.premium_btn.setObjectName("PremiumButton")
         self.premium_btn.setToolTip("Premium subscription - boost egging power and remove ads")
         self.premium_btn.clicked.connect(self.open_premium_dialog)
         row1.addWidget(self.premium_btn, 1)
 
         # GAT Coin button
         self.gat_coin_btn = QtWidgets.QPushButton("💎")
+        self.gat_coin_btn.setObjectName("GatCoinButton")
         self.gat_coin_btn.setFixedWidth(48)
         self.gat_coin_btn.setToolTip("GAT Coin Wallet System")
         self.gat_coin_btn.clicked.connect(self.open_gat_coin_system)
@@ -12901,12 +13979,23 @@ class GatorrentApp(QtWidgets.QWidget):
 
         # Website Link button
         self.website_link_btn = QtWidgets.QPushButton("🔗")
+        self.website_link_btn.setObjectName("WebsiteLinkButton")
         self.website_link_btn.setFixedWidth(48)
         self.website_link_btn.setToolTip("Link to Website for Egg Collection")
         self.website_link_btn.clicked.connect(self.show_website_linking)
         row1.addWidget(self.website_link_btn, 0)
 
+        # Browser pane minimize/restore toggle (always visible on the
+        # left half, so the browser can be brought back once minimized)
+        self.browser_toggle_btn = QtWidgets.QPushButton("🌐»")
+        self.browser_toggle_btn.setObjectName("BrowserToggleButton")
+        self.browser_toggle_btn.setFixedWidth(56)
+        self.browser_toggle_btn.setToolTip("Minimize browser pane")
+        self.browser_toggle_btn.clicked.connect(self.toggle_browser_pane)
+        row1.addWidget(self.browser_toggle_btn, 0)
+
         self.donate_btn = QtWidgets.QPushButton("💰")
+        self.donate_btn.setObjectName("DonateButton")
         self.donate_btn.setFixedWidth(48)
         self.donate_btn.setToolTip("Support Gatorrent Development")
         self.donate_btn.clicked.connect(self.show_donate_dropdown)
@@ -12930,6 +14019,7 @@ class GatorrentApp(QtWidgets.QWidget):
 
         # Selection controls
         self.select_all_btn = QtWidgets.QPushButton("Select All")
+        self.select_all_btn.setObjectName("SelectAllButton")
         self.select_all_btn.setToolTip("Select all items in the queue")
         self.select_all_btn.clicked.connect(self.select_all_torrents)
         row2.addWidget(self.select_all_btn, 0)
@@ -12944,12 +14034,14 @@ class GatorrentApp(QtWidgets.QWidget):
 
         # Favorites star button
         self.favorites_btn = QtWidgets.QPushButton("★")
+        self.favorites_btn.setObjectName("FavoritesButton")
         self.favorites_btn.setToolTip("Favorites")
         self.favorites_btn.setFixedWidth(40)
         self.favorites_btn.clicked.connect(self.show_favorites)
         search_row.addWidget(self.favorites_btn)
 
         self.search_bar = QtWidgets.QLineEdit()
+        self.search_bar.setObjectName("SearchBar")
         self.search_bar.setPlaceholderText("Search torrents, YouTube Playlist/Video, SoundCloud, Spotify, Instagram, TikTok, Facebook...")
         self.search_bar.returnPressed.connect(self.search_google)  # Enter key triggers Google search in browser
         search_row.addWidget(self.search_bar, 1)
@@ -12957,6 +14049,7 @@ class GatorrentApp(QtWidgets.QWidget):
         # Search buttons on right side of search bar
         # IMDb button 🎬
         self.imdb_btn = QtWidgets.QPushButton("🎬")
+        self.imdb_btn.setObjectName("ImdbButton")
         self.imdb_btn.setFixedWidth(40)
         self.imdb_btn.setToolTip("Search IMDb in integrated browser")
         self.imdb_btn.clicked.connect(self.search_imdb)
@@ -12964,6 +14057,7 @@ class GatorrentApp(QtWidgets.QWidget):
 
         # YouTube button ▶️
         self.yt_btn = QtWidgets.QPushButton("▶️")
+        self.yt_btn.setObjectName("YouTubeButton")
         self.yt_btn.setFixedWidth(40)
         self.yt_btn.setToolTip("Search YouTube in integrated browser")
         self.yt_btn.clicked.connect(self.search_youtube)
@@ -12971,6 +14065,7 @@ class GatorrentApp(QtWidgets.QWidget):
 
         # Pirate Bay button ☠️
         self.pb_btn = QtWidgets.QPushButton("☠️")
+        self.pb_btn.setObjectName("PirateBayButton")
         self.pb_btn.setFixedWidth(40)
         self.pb_btn.setToolTip("Search Pirate Bay in integrated browser")
         self.pb_btn.clicked.connect(self.search_pirate_bay)
@@ -12978,6 +14073,7 @@ class GatorrentApp(QtWidgets.QWidget):
 
         # Google search button 🔍
         self.search_btn = QtWidgets.QPushButton("🔍")
+        self.search_btn.setObjectName("GoogleSearchButton")
         self.search_btn.setFixedWidth(40)
         self.search_btn.setToolTip("Google Search in integrated browser")
         self.search_btn.clicked.connect(self.search_google)
@@ -12989,6 +14085,7 @@ class GatorrentApp(QtWidgets.QWidget):
         add_row = QtWidgets.QHBoxLayout()
 
         self.add_btn = QtWidgets.QPushButton("➕ Add Torrent/Media To Download")
+        self.add_btn.setObjectName("AddTorrentButton")
         self.add_btn.setToolTip("Add torrents, magnet links, or media from YouTube, SoundCloud, Spotify, Instagram, TikTok, Facebook")
         self.add_menu = QtWidgets.QMenu(self)
 
@@ -13007,6 +14104,7 @@ class GatorrentApp(QtWidgets.QWidget):
 
         # Row 5: Queue label
         self.queue_label = QtWidgets.QLabel("Active Queue: 0/5 | Total: 0")
+        self.queue_label.setObjectName("QueueLabel")
         outer.addWidget(self.queue_label)
 
         # Selection stats label
@@ -13017,15 +14115,35 @@ class GatorrentApp(QtWidgets.QWidget):
 
         # Middle scroll area
         self.scroll_area = QScrollArea()
+        self.scroll_area.setObjectName("DownloadListScrollArea")
         self.scroll_area.setWidgetResizable(True)
         self.scroll_widget = QtWidgets.QWidget()
         self.list_area = QtWidgets.QVBoxLayout(self.scroll_widget)
         self.scroll_area.setWidget(self.scroll_widget)
+        # Wheel over ANY part of the downloads list must scroll it.
+        # Child widgets covering the items (buttons, checkbox, progress
+        # bar, labels) can swallow the wheel before it reaches the
+        # scroll area depending on where the pointer is, which made
+        # scrolling work only on the very left of each download row
+        # (Gary, 2026-12-10/11 -- forwarding the event object to the
+        # viewport still failed on the Mac). The filter is therefore
+        # installed at APPLICATION level, so it sees every wheel event
+        # before any child widget -- including children created after
+        # the item was added -- and eventFilter moves the scrollbar
+        # directly instead of re-sending the event and hoping the
+        # viewport/scrollbar chain honours it.
+        self._downloads_wheel_remainder = {QtCore.Qt.Vertical: 0.0,
+                                           QtCore.Qt.Horizontal: 0.0}
+        self.scroll_widget.installEventFilter(self)
+        _qapp = QtWidgets.QApplication.instance()
+        if _qapp is not None:
+            _qapp.installEventFilter(self)
         outer.addWidget(self.scroll_area, 1)
 
         # Bottom controls
         bottom = QtWidgets.QHBoxLayout()
         self.trash_btn = QtWidgets.QPushButton("🗑")
+        self.trash_btn.setObjectName("TrashButton")
         self.trash_btn.setToolTip("Open trash and logs")
         self.trash_btn.clicked.connect(self.open_trash)
         bottom.addWidget(self.trash_btn)
@@ -13033,7 +14151,7 @@ class GatorrentApp(QtWidgets.QWidget):
         self.notify_btn = QtWidgets.QPushButton("🔔")
         self.notify_btn.setCheckable(True)
         self.notify_btn.setChecked(self.notifications_enabled)
-        self.notify_btn.setToolTip("Toggle notifications on/off")
+        self.notify_btn.setToolTip("Toggle notifications on/off (popups, overlay and sound)")
         self.notify_btn.clicked.connect(self.toggle_notifications)
         bottom.addWidget(self.notify_btn)
 
@@ -13106,13 +14224,9 @@ class GatorrentApp(QtWidgets.QWidget):
         # Track application start time for real uptime stats
         self.app_start_time = time.time()
 
-        # Notification system
-        self.notification_queue = []
-        self.active_notification = None
-
-        # Folder monitoring and system notifications
-        self.folder_changes_log = []
-        self.system_notifications_enabled = self.cfg.get("system_notifications", True)
+        # Notification system state was initialised before the UI
+        # built (see above); do not reset it here or popups queued
+        # during startup would be silently dropped / orphaned.
 
         # Load downloads and check for stopped states
         downloads = self.cfg.get("downloads", [])
@@ -13146,9 +14260,9 @@ class GatorrentApp(QtWidgets.QWidget):
         self.update_queue_counter()
 
         # Start luck display updates
-        self.luck_update_timer = QtCore.QTimer()
+        self.luck_update_timer = QtCore.QTimer(self)
         self.luck_update_timer.timeout.connect(self.update_luck_display)
-        self.luck_update_timer.start(5000)  # Update every 5 seconds
+        self.luck_update_timer.start(30000)
 
         # Initial luck display update
         QtCore.QTimer.singleShot(2000, self.update_luck_display)
@@ -13184,7 +14298,7 @@ class GatorrentApp(QtWidgets.QWidget):
             self.status(f"{emoji} FOUND EGG #{discovery_number}! {egg_type} - {gat_reward:.4f} GAT!", color)
 
             # System notification if enabled
-            if self.cfg.get("notifications_default", True):
+            if getattr(self, "notifications_enabled", True):
                 if hasattr(self, 'notify_system_event'):
                     self.notify_system_event(
                         f"EGG_DISCOVERY_{rarity.upper()}",
@@ -13500,7 +14614,14 @@ class GatorrentApp(QtWidgets.QWidget):
         cmd_queue = getattr(self, 'egging_command_queue', None)
         if cmd_queue is None:
             return
-        while True:
+        # Perf: bounded drain -- at most 64 commands / 8 ms per 100 ms
+        # tick; the rest run next tick. A burst of queued commands can
+        # no longer stall the GUI thread in one tick. (Waiting callers
+        # have a 2 s timeout; 64/tick drains the full 1024 cap in
+        # 1.6 s worst case, inside that bound.)
+        _deadline = time.perf_counter() + 0.008
+        _ran = 0
+        while _ran < 64:
             try:
                 cmd = cmd_queue.get_nowait()
             except queue.Empty:
@@ -13513,6 +14634,18 @@ class GatorrentApp(QtWidgets.QWidget):
             finally:
                 if cmd.get("done") is not None:
                     cmd["done"].set()
+            _ran += 1
+            if time.perf_counter() >= _deadline:
+                break
+        # Adaptive idle bound: poll slowly when the queue is empty,
+        # drain fast while a backlog exists. Worst-case added
+        # latency for a lone command is 1 s (fire-and-forget only;
+        # no caller blocks on this queue).
+        timer = getattr(self, '_egging_command_timer', None)
+        if timer is not None:
+            want = 100 if not cmd_queue.empty() else 1000
+            if timer.interval() != want:
+                timer.setInterval(want)
 
     def poll_pobw_balances(self):
         """S4: GUI-thread poll of the POBW balances triple buffer.
@@ -13580,6 +14713,7 @@ class GatorrentApp(QtWidgets.QWidget):
         """Setup live network status widget"""
         # Network status frame (store reference for theme updates)
         self.network_frame = QtWidgets.QFrame()
+        self.network_frame.setObjectName("NetworkStatusFrame")
         self.network_frame.setFrameStyle(QtWidgets.QFrame.StyledPanel)
         # Note: Styling applied by apply_theme_to_network_status()
 
@@ -13678,10 +14812,26 @@ class GatorrentApp(QtWidgets.QWidget):
             'last_update': time.time()
         }
 
+        # Start the pool connection: feeding is inherent while using
+        # Gatorrent (5 Mbps cap by default, Settings can limit/stop)
+        # and Live Network Status reports it.
+        self.pool_client = None
+        if POOL_CLIENT_AVAILABLE:
+            try:
+                _pool_cfg = dict(getattr(self, 'cfg', {}) or {})
+                _pool_cfg.setdefault('discovery_bootstrap_enabled', False)  # no central server: live pooled clients are the service; pool feeding inherent while using, within disclosed caps
+                self.pool_client = start_pool_client(_pool_cfg)
+                _ps = self.pool_client.stats()
+                log_event(f"[POOL] connected={_ps['pool_connected']} "
+                          f"trust={_ps['trust_configured']} "
+                          f"peers={_ps['pool_peers_online']} cap={_ps['cap_mbps']}Mbps")
+            except Exception as e:
+                log_event(f"[POOL] start failed: {e}")
+
         # Start network monitoring timer
-        self.network_timer = QtCore.QTimer()
+        self.network_timer = QtCore.QTimer(self)
         self.network_timer.timeout.connect(self.update_network_status)
-        self.network_timer.start(1000)  # Update every second
+        self.network_timer.start(2000)  # 2 s; hidden window skips work
 
         # Initial update
         QtCore.QTimer.singleShot(500, self.update_network_status)
@@ -13689,6 +14839,11 @@ class GatorrentApp(QtWidgets.QWidget):
         # Loader-lockup fix: the background server check reports back
         # through this signal (queued to the GUI thread).
         self.server_status_ready.connect(self._apply_server_status)
+        self.media_info_ready.connect(self._finish_add_music_download)
+        self.update_check_ready.connect(self._on_update_check)
+        self.update_download_ready.connect(self._on_update_downloaded)
+        self._update_check_running = False
+        self._update_panel_open = False
 
         # Loader-lockup fix: [HEALTH] line every 60 s so a future
         # accumulation is caught within a day instead of a week (see
@@ -13696,7 +14851,7 @@ class GatorrentApp(QtWidgets.QWidget):
         self._on_progress_ms_accum = 0.0
         self._on_progress_calls = 0
         self._refresh_logs_last_ms = 0.0
-        self.health_timer = QtCore.QTimer()
+        self.health_timer = QtCore.QTimer(self)
         self.health_timer.timeout.connect(self._log_health)
         self.health_timer.start(60000)  # Every 60 seconds
         QtCore.QTimer.singleShot(5000, self._log_health)  # First line early
@@ -13720,10 +14875,26 @@ class GatorrentApp(QtWidgets.QWidget):
             log_lines = 0
             log_path = LOG_FILE
             if log_path and os.path.exists(log_path):
-                log_mb = os.path.getsize(log_path) / (1024 * 1024)
+                size = os.path.getsize(log_path)
+                log_mb = size / (1024 * 1024)
+                # Incremental line count: this used to read the WHOLE
+                # log (up to the 10 MB rotation cap) on the GUI thread
+                # every 60 s just to count newlines. Count only bytes
+                # appended since the last health tick; a shrink means
+                # rotation, so recount from zero once.
                 try:
-                    with open(log_path, 'rb') as f:
-                        log_lines = f.read().count(b'\n')
+                    offset = getattr(self, '_health_log_offset', 0)
+                    lines = getattr(self, '_health_log_lines', 0)
+                    if getattr(self, '_health_log_path', None) != log_path or size < offset:
+                        offset, lines = 0, 0
+                    if size > offset:
+                        with open(log_path, 'rb') as f:
+                            f.seek(offset)
+                            lines += f.read(size - offset).count(b'\n')
+                    self._health_log_path = log_path
+                    self._health_log_offset = size
+                    self._health_log_lines = lines
+                    log_lines = lines
                 except OSError:
                     log_lines = -1
             refresh_ms = getattr(self, '_refresh_logs_last_ms', 0.0)
@@ -13873,6 +15044,16 @@ class GatorrentApp(QtWidgets.QWidget):
         """Update live network status display"""
         try:
             import psutil
+            if not self.isVisible() or self.isMinimized():
+                # Idle bound: no label/server work while hidden; keep
+                # the byte baseline fresh so the first visible tick
+                # is a real 2 s rate, not an averaged-over-hidden one.
+                net_io = psutil.net_io_counters()
+                if self.network_stats['last_bytes_sent']:
+                    self.network_stats['last_bytes_sent'] = net_io.bytes_sent
+                    self.network_stats['last_bytes_recv'] = net_io.bytes_recv
+                    self.network_stats['last_update'] = time.time()
+                return
 
             # Get current network stats
             net_io = psutil.net_io_counters()
@@ -13903,18 +15084,22 @@ class GatorrentApp(QtWidgets.QWidget):
             session_upload = net_io.bytes_sent - self.network_stats['session_bytes_sent']
             session_download = net_io.bytes_recv - self.network_stats['session_bytes_recv']
 
-            # Update display with proper formatting
+            # Update display with proper formatting. Change-only
+            # setText: unconditional writes forced a layout/repaint
+            # pass on 8 labels every second even when idle at 0.
+            def _set(label, text):
+                if label.text() != text:
+                    label.setText(text)
             if FORMAT_UTILS_AVAILABLE:
-                self.upload_speed_label.setText(f"⬆️ {format_speed(upload_speed)}")
-                self.download_speed_label.setText(f"⬇️ {format_speed(download_speed)}")
-                self.upload_total_label.setText(f"Session: {format_bytes(session_upload)}")
-                self.download_total_label.setText(f"Session: {format_bytes(session_download)}")
+                _set(self.upload_speed_label, f"⬆️ {format_speed(upload_speed)}")
+                _set(self.download_speed_label, f"⬇️ {format_speed(download_speed)}")
+                _set(self.upload_total_label, f"Session: {format_bytes(session_upload)}")
+                _set(self.download_total_label, f"Session: {format_bytes(session_download)}")
             else:
-                # Fallback formatting
-                self.upload_speed_label.setText(f"⬆️ {upload_speed/1024:.1f} KBps")
-                self.download_speed_label.setText(f"⬇️ {download_speed/1024:.1f} KBps")
-                self.upload_total_label.setText(f"Session: {session_upload/1024/1024:.1f} MB")
-                self.download_total_label.setText(f"Session: {session_download/1024/1024:.1f} MB")
+                _set(self.upload_speed_label, f"⬆️ {upload_speed/1024:.1f} KBps")
+                _set(self.download_speed_label, f"⬇️ {download_speed/1024:.1f} KBps")
+                _set(self.upload_total_label, f"Session: {session_upload/1024/1024:.1f} MB")
+                _set(self.download_total_label, f"Session: {session_download/1024/1024:.1f} MB")
 
             # Update siphon info (CROC downloads and DINO seeding)
             siphon_percentage = 0.0
@@ -13937,22 +15122,22 @@ class GatorrentApp(QtWidgets.QWidget):
             # (1024*1024), which is MB/s mislabelled as Mbps (8x too small).
             croc_allocation_mbps = bytes_per_sec_to_mbps(download_speed) * (siphon_percentage / 100.0) if download_speed > 0 else 0.0
 
-            self.siphon_rate_label.setText(f"🐊 {siphon_percentage:.1f}% CROC ({croc_allocation_mbps:.2f} Mbps)")
+            _set(self.siphon_rate_label, f"🐊 {siphon_percentage:.1f}% CROC ({croc_allocation_mbps:.2f} Mbps)")
             if FORMAT_UTILS_AVAILABLE:
-                self.siphon_total_label.setText(f"CROCs: {format_bytes(siphon_contributed * 1024 * 1024)}")
+                _set(self.siphon_total_label, f"CROCs: {format_bytes(siphon_contributed * 1024 * 1024)}")
             else:
-                self.siphon_total_label.setText(f"CROCs: {siphon_contributed:.1f} MB")
+                _set(self.siphon_total_label, f"CROCs: {siphon_contributed:.1f} MB")
 
             # Update DINO seeding display - use same percentage as siphon for consistency
             # Calculate actual DINO allocation based on upload speed and siphon percentage
             # (same canonical bytes/sec -> Mbps conversion as the CROC label).
             dino_allocation_mbps = bytes_per_sec_to_mbps(upload_speed) * (siphon_percentage / 100.0) if upload_speed > 0 else 0.0
 
-            self.dino_seeding_label.setText(f"🦕 {siphon_percentage:.1f}% DINO ({dino_allocation_mbps:.2f} Mbps)")
+            _set(self.dino_seeding_label, f"🦕 {siphon_percentage:.1f}% DINO ({dino_allocation_mbps:.2f} Mbps)")
             if FORMAT_UTILS_AVAILABLE:
-                self.dino_total_label.setText(f"DINOs: {format_bytes(dino_seeding_contributed * 1024 * 1024)}")
+                _set(self.dino_total_label, f"DINOs: {format_bytes(dino_seeding_contributed * 1024 * 1024)}")
             else:
-                self.dino_total_label.setText(f"DINOs: {dino_seeding_contributed:.1f} MB")
+                _set(self.dino_total_label, f"DINOs: {dino_seeding_contributed:.1f} MB")
 
             # Update server status
             self.update_server_status()
@@ -13966,6 +15151,27 @@ class GatorrentApp(QtWidgets.QWidget):
             log_event(f"[ERROR] Network status update failed: {e}")
             self.upload_speed_label.setText("⬆️ Error")
             self.download_speed_label.setText("⬇️ Error")
+
+    def closeEvent(self, event):
+        """Stop pool + timers cleanly; flush verified earning credit."""
+        try:
+            self.dismiss_all_notifications()
+        except Exception:
+            pass
+        try:
+            pool = getattr(self, 'pool_client', None)
+            if pool is not None:
+                pool.stop()
+        except Exception:
+            pass
+        for name in ('network_timer', 'health_timer'):
+            timer = getattr(self, name, None)
+            if timer is not None:
+                try:
+                    timer.stop()
+                except Exception:
+                    pass
+        event.accept()
 
     def _apply_server_status(self, server_status, ping_status, status_color):
         """GUI-thread slot for the background server check: update the two
@@ -13995,6 +15201,42 @@ class GatorrentApp(QtWidgets.QWidget):
         checks. When no VPS integration is configured there is nothing to
         check and the labels stay on their Disconnected default.
         """
+        # The server is the pool: status = pool connection, verified
+        # bytes only. No central server / localhost check anymore.
+        pool = getattr(self, 'pool_client', None)
+        if pool is not None:
+            # Perf: pool.stats() at most every 5 s (was every 1 s
+            # network tick). stats()->credit() appends+fsyncs the
+            # earning ledger whenever served bytes moved, so the 1 s
+            # cadence put a disk fsync on the GUI thread every second
+            # while serving. Labels keep last values between checks.
+            _now = time.time()
+            if _now - getattr(self, '_pool_stats_last_time', 0.0) < 5.0:
+                return
+            self._pool_stats_last_time = _now
+            try:
+                ps = pool.stats()
+                self.network_stats.update({
+                    'pool_connected': ps['pool_connected'],
+                    'pool_peers_online': ps['pool_peers_online'],
+                    'pool_verified_bytes_served': ps['verified_bytes_served'],
+                    'pool_trust_configured': ps['trust_configured'],
+                    'pool_credit': ps.get('credit', {}),
+                })
+                if not ps['pool_connected']:
+                    self._apply_server_status("🔌 Pool off", "Ping: --- ms", "#ff6b6b")
+                elif not ps['trust_configured']:
+                    self._apply_server_status(
+                        f"🔌 Pool ({ps['pool_peers_online']} peers, no trust config)",
+                        f"Cap: {ps['cap_mbps']:.0f} Mbps", "#ffd93d")
+                else:
+                    self._apply_server_status(
+                        f"🔌 Pool ({ps['pool_peers_online']} peers)",
+                        f"Verified: {ps['verified_mbps_avg']:.2f} Mbps avg",
+                        "#4ecdc4")
+                return
+            except Exception as e:
+                log_event(f"[POOL] status failed: {e}")
         if not getattr(self, 'vps_client_integration', None):
             self._apply_server_status("🔌 Disconnected", "Ping: --- ms", "#ff6b6b")
             return
@@ -14113,11 +15355,33 @@ class GatorrentApp(QtWidgets.QWidget):
             log_event(f"[ERROR] Failed to force update all downloads: {e}")
 
     # ---------- Add Torrent Methods ----------
+    def _download_add_blocked(self, key):
+        """Duplicate + total-cap guard for every add path."""
+        downloads = self.cfg.get("downloads", [])
+        if len(downloads) >= MAX_TOTAL:
+            QMessageBox.warning(
+                self, "Download Limit",
+                f"You already have {MAX_TOTAL} downloads. "
+                "Remove one before adding another.")
+            return True
+        if key and any((d.get("magnet") or d.get("url") or "") == key
+                       for d in downloads):
+            QMessageBox.information(
+                self, "Already Added",
+                "That download is already in your downloads.")
+            return True
+        return False
+
     def add_magnet_link(self):
         text, ok = QtWidgets.QInputDialog.getText(self, "Add Magnet Link", "Enter magnet link:")
+        if ok and not text.strip():
+            QMessageBox.warning(self, "Empty Input", "Enter a magnet link first.")
+            return
         if ok and text.strip():
             magnet = text.strip()
-            if magnet.startswith("magnet:"):
+            if self._download_add_blocked(magnet):
+                return
+            if magnet.startswith("magnet:") and "xt=urn:btih:" in magnet:
                 # Try to extract name from magnet link
                 torrent_name = magnet_display_name(magnet)
 
@@ -14141,10 +15405,12 @@ class GatorrentApp(QtWidgets.QWidget):
                         is_folder=False
                     )
             else:
-                QMessageBox.warning(self, "Invalid Input", "Please enter a valid magnet link starting with 'magnet:'")
+                QMessageBox.warning(self, "Invalid Input", "Please enter a valid magnet link (magnet:?xt=urn:btih:...)")
 
     def add_torrent_file(self):
         file_path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Select .torrent File", "", "Torrent Files (*.torrent)")
+        if file_path and self._download_add_blocked(file_path):
+            return
         if file_path:
             download_entry = {"magnet": file_path, "name": os.path.basename(file_path)}
             self.cfg["downloads"].append(download_entry)
@@ -14173,7 +15439,11 @@ class GatorrentApp(QtWidgets.QWidget):
             url = dialog.get_url()
             force_wav = dialog.get_force_wav()
 
-            if url and (url.startswith("http://") or url.startswith("https://")):
+            if not url:
+                QMessageBox.warning(self, "Empty Input", "Enter a URL first.")
+            elif self._download_add_blocked(url):
+                return
+            elif url and (url.startswith("http://") or url.startswith("https://")):
                 # Check if it's a music/video platform URL
                 if self.is_youtube_url(url):
                     self.add_music_download(url, "youtube", force_wav)
@@ -14206,6 +15476,8 @@ class GatorrentApp(QtWidgets.QWidget):
             self.cfg.get("download_path", DEFAULT_DOWNLOADS)
         )
 
+        if folder_path and self._download_add_blocked(f"folder:{folder_path}"):
+            return
         if folder_path:
             folder_name = os.path.basename(folder_path)
             if not folder_name:
@@ -14750,8 +16022,8 @@ class GatorrentApp(QtWidgets.QWidget):
             actual_format = 'mp3'  # Download as MP3, convert to WAV
             convert_to_wav = True
             display_format = 'WAV'
-        elif global_wav_convert and platform in ['soundcloud', 'spotify'] and format_type in ['mp3', 'wav']:
-            # Global WAV convert setting (audio platforms only, not YouTube when MP4 is selected)
+        elif global_wav_convert and format_type in ['mp3', 'wav']:
+            # Global WAV convert setting (any audio-format download, any platform)
             actual_format = 'mp3' if format_type == 'wav' else format_type
             convert_to_wav = True
             display_format = 'WAV (auto-convert)'
@@ -14770,12 +16042,16 @@ class GatorrentApp(QtWidgets.QWidget):
             if not shutil.which('yt-dlp'):
                 raise Exception("yt-dlp not found in PATH")
 
-            result = subprocess.run(['yt-dlp', '--version'],
-                                  capture_output=True, text=True, timeout=10)
-            if result.returncode != 0:
-                raise Exception(f"yt-dlp version check failed: {result.stderr}")
-
-            log_event(f"[YT-DLP] Version check passed: {result.stdout.strip()}")
+            # Perf: cache the version check per process -- it spawned
+            # yt-dlp on the GUI thread on every single add.
+            global _ytdlp_version_cache
+            if _ytdlp_version_cache is None:
+                result = subprocess.run(['yt-dlp', '--version'],
+                                      capture_output=True, text=True, timeout=10)
+                if result.returncode != 0:
+                    raise Exception(f"yt-dlp version check failed: {result.stderr}")
+                _ytdlp_version_cache = result.stdout.strip()
+            log_event(f"[YT-DLP] Version check passed: {_ytdlp_version_cache}")
 
         except Exception as e:
             platform_names = {
@@ -14796,9 +16072,26 @@ class GatorrentApp(QtWidgets.QWidget):
             log_event(f"[ERROR] yt-dlp check failed for {platform}: {e}")
             return
 
-        # Get video/playlist info
+        # Get video/playlist info OFF the GUI thread: yt-dlp
+        # extraction blocks up to its 45 s timeout, and this used to
+        # freeze the whole app on every add. The result returns via
+        # media_info_ready (queued to the GUI thread), where
+        # _finish_add_music_download runs the original handling.
+        def _fetch_info():
+            try:
+                info = self.get_media_info(url, platform)
+                self.media_info_ready.emit((url, platform, force_wav, info, None))
+            except Exception as exc:
+                self.media_info_ready.emit((url, platform, force_wav, None, exc))
+        threading.Thread(target=_fetch_info, daemon=True,
+                         name="gatorrent-media-info").start()
+        return
+
+    def _finish_add_music_download(self, payload):
+        url, platform, force_wav, media_info, _error = payload
         try:
-            media_info = self.get_media_info(url, platform)
+            if _error is not None:
+                raise _error
             if not media_info:
                 # Provide platform-specific error messages
                 if platform == 'youtube':
@@ -15007,6 +16300,91 @@ class GatorrentApp(QtWidgets.QWidget):
         # For newer macOS versions, allow WebEngine
         return True
 
+    def toggle_browser_pane(self):
+        """Minimize the browser half to nothing, or restore it.
+
+        Downloads, pool and player keep running either way — this only
+        collapses the right-hand pane of the main splitter. The window
+        itself corrects to the remaining sizing: minimizing shrinks the
+        window by the browser half's width so the app half keeps the
+        exact width it had (it does not stretch to fill the old window),
+        and restoring grows the window back by that width.
+        """
+        splitter = getattr(self, 'main_splitter', None)
+        pane = getattr(self, 'browser_widget', None)
+        if splitter is None or pane is None:
+            return
+        if pane.isVisible() and splitter.sizes()[1] > 0:
+            sizes = splitter.sizes()
+            self._browser_pane_sizes = sizes
+            # Width the window loses: everything in the splitter that is
+            # not the app half (browser pane + divider handle).
+            shrink_by = max(splitter.width() - sizes[0], 0)
+            self._browser_minimized_shrink = shrink_by
+            self._browser_was_maximized = self.isMaximized()
+            if self._browser_was_maximized:
+                # A maximized window cannot shrink; drop to normal size
+                # first so the corrected width can apply. Restore puts
+                # it back to maximized.
+                self.showNormal()
+            pane.hide()
+            splitter.setSizes([sizes[0], 0])
+            if shrink_by > 0 and not self.isFullScreen():
+                self.resize(max(self.width() - shrink_by, 1),
+                            self.height())
+            minimized = True
+        else:
+            sizes = getattr(self, '_browser_pane_sizes', None)
+            shrink_by = getattr(self, '_browser_minimized_shrink', 0)
+            pane.show()
+            if sizes and sizes[1] > 0 and shrink_by > 0:
+                # Minimized via this toggle: grow the window back by the
+                # width it lost, keeping the app half at whatever width
+                # it has now (the user may have resized while minimized)
+                # and giving the browser its old width back.
+                left_now = splitter.sizes()[0] or sizes[0]
+                if not self.isFullScreen():
+                    new_width = self.width() + shrink_by
+                    self.resize(new_width, self.height())
+                    # Keep the grown window on screen if it would run
+                    # off the right edge.
+                    try:
+                        avail = self.screen().availableGeometry()
+                        if self.x() + new_width > avail.right() + 1:
+                            self.move(max(avail.left(),
+                                          avail.right() + 1 - new_width),
+                                      self.y())
+                    except Exception:
+                        pass
+                splitter.setSizes([left_now, sizes[1]])
+                if getattr(self, '_browser_was_maximized', False):
+                    self.showMaximized()
+            else:
+                # Collapsed some other way (divider dragged shut): the
+                # window never shrank, so just re-split its width.
+                if not sizes or sizes[1] <= 0:
+                    total = max(splitter.width(), 2)
+                    sizes = [total // 2, total - total // 2]
+                splitter.setSizes(sizes)
+            self._browser_minimized_shrink = 0
+            self._browser_was_maximized = False
+            minimized = False
+        btn = getattr(self, 'browser_toggle_btn', None)
+        if btn is not None:
+            btn.setText("🌐«" if minimized else "🌐»")
+            btn.setToolTip("Restore browser pane" if minimized
+                           else "Minimize browser pane")
+        log_event(f"[BROWSER] Browser pane "
+                  f"{'minimized' if minimized else 'restored'}")
+
+    def ensure_browser_pane_visible(self):
+        """Restore the browser half if it is currently minimized."""
+        pane = getattr(self, 'browser_widget', None)
+        splitter = getattr(self, 'main_splitter', None)
+        if pane is not None and splitter is not None and (
+                not pane.isVisible() or splitter.sizes()[1] <= 0):
+            self.toggle_browser_pane()
+
     def setup_integrated_browser(self, main_splitter):
         """Setup integrated browser on the right side"""
         # Test WebEngine safety at runtime
@@ -15016,6 +16394,7 @@ class GatorrentApp(QtWidgets.QWidget):
             try:
                 # Create browser widget
                 self.browser_widget = QtWidgets.QWidget()
+                self.browser_widget.setObjectName("BrowserPane")
                 browser_layout = QtWidgets.QVBoxLayout(self.browser_widget)
                 browser_layout.setContentsMargins(5, 5, 5, 5)
 
@@ -15043,7 +16422,7 @@ class GatorrentApp(QtWidgets.QWidget):
                 # Home button
                 self.browser_home_btn = QtWidgets.QPushButton("🏠")
                 self.browser_home_btn.setFixedSize(30, 30)
-                self.browser_home_btn.setToolTip("Home (Google)")
+                self.browser_home_btn.setToolTip("Home (Gatorrent pool dashboard)")
                 browser_controls.addWidget(self.browser_home_btn)
 
                 # URL bar
@@ -15085,7 +16464,7 @@ class GatorrentApp(QtWidgets.QWidget):
                 # Dashboard button 📊
                 self.browser_dashboard_btn = QtWidgets.QPushButton("📊")
                 self.browser_dashboard_btn.setFixedSize(30, 30)
-                self.browser_dashboard_btn.setToolTip("Open Gatorrent Dashboard")
+                self.browser_dashboard_btn.setToolTip("Open live Gatorrent dashboard (pool detected)")
                 self.browser_dashboard_btn.clicked.connect(self.open_dashboard)
                 browser_controls.addWidget(self.browser_dashboard_btn)
 
@@ -15096,40 +16475,30 @@ class GatorrentApp(QtWidgets.QWidget):
                 self.browser_egging_logs_btn.clicked.connect(self.open_egging_logs)
                 browser_controls.addWidget(self.browser_egging_logs_btn)
 
+                # Minimize browser pane button »
+                self.browser_minimize_btn = QtWidgets.QPushButton("»")
+                self.browser_minimize_btn.setFixedSize(30, 30)
+                self.browser_minimize_btn.setToolTip("Minimize browser pane")
+                self.browser_minimize_btn.clicked.connect(self.toggle_browser_pane)
+                browser_controls.addWidget(self.browser_minimize_btn)
+
                 browser_layout.addLayout(browser_controls)
 
                 # Web view - initialize WebEngine with safety measures
                 try:
                     from PyQt5.QtWebEngineWidgets import QWebEngineView, QWebEngineProfile, QWebEngineSettings
 
-                    # Apply extra macOS safety settings
-                    import platform
-                    if platform.system() == 'Darwin':
-                        # Set WebEngine environment variables for macOS with media support
-                        os.environ['QTWEBENGINE_DISABLE_SANDBOX'] = '1'
-                        os.environ['QTWEBENGINE_CHROMIUM_FLAGS'] = (
-                            '--no-sandbox '
-                            '--disable-gpu '
-                            '--disable-software-rasterizer '
-                            '--enable-features=VaapiVideoDecoder '
-                            '--disable-features=VizDisplayCompositor '
-                            '--enable-accelerated-video-decode '
-                            '--enable-gpu-rasterization '
-                            '--autoplay-policy=no-user-gesture-required '
-                            '--allow-running-insecure-content '
-                            '--disable-web-security '
-                            '--allow-cross-origin-auth-prompt'
-                        )
-                        os.environ['QT_QUICK_BACKEND'] = 'software'
-
-                        # Additional media codec support
-                        os.environ['QTWEBENGINE_MEDIA_CODECS'] = 'proprietary'
-                        os.environ['QTWEBENGINE_ENABLE_VIDEO'] = '1'
-
-                        log_event("[BROWSER] Applied macOS WebEngine settings with video playback support")
-
+                    # Chromium flags were set before Qt imports (top of
+                    # file). Do NOT overwrite them here: this block used
+                    # to set --disable-gpu + --disable-software-rasterizer
+                    # + VizDisplayCompositor off after QApplication and
+                    # WebEngine import, which blanked the pane on macOS.
                     # Configure WebEngine profile for video playback and stability
                     profile = QWebEngineProfile.defaultProfile()
+                    try:
+                        profile.setHttpCacheMaximumSize(50 * 1024 * 1024)
+                    except Exception:
+                        pass
                     settings = profile.settings()
 
                     # Core functionality
@@ -15166,7 +16535,12 @@ class GatorrentApp(QtWidgets.QWidget):
 
                     # Create custom WebEngine view with context menu
                     self.browser_view = CustomBrowserView(self.browser_widget, self)
-                    browser_layout.addWidget(self.browser_view)
+                    browser_layout.addWidget(self.browser_view, 1)
+                    try:
+                        self.browser_view.page().setBackgroundColor(
+                            QtGui.QColor(20, 8, 31))
+                    except Exception:
+                        pass
 
                     # Load the home page
                     QtCore.QTimer.singleShot(100, self.browser_go_home)  # Load after UI is ready
@@ -15179,6 +16553,10 @@ class GatorrentApp(QtWidgets.QWidget):
                     self.browser_go_btn.clicked.connect(self.navigate_to_url)
                     self.browser_url_bar.returnPressed.connect(self.navigate_to_url)
                     self.browser_view.urlChanged.connect(self.on_url_changed)
+                    self.browser_view.loadFinished.connect(
+                        self._on_browser_load_finished)
+                    self.browser_back_btn.setEnabled(False)
+                    self.browser_forward_btn.setEnabled(False)
 
                     # Setup video playback support
                     self.setup_fullscreen_support()
@@ -15257,12 +16635,12 @@ class GatorrentApp(QtWidgets.QWidget):
                     margin: 0;
                     padding: 40px 20px;
                     min-height: 100%;
-                    background: linear-gradient(135deg, #1a1a2e 0%, #16213e 50%, #0f3460 100%);
-                    background-image: url('{logo_base64}');
-                    background-repeat: no-repeat;
-                    background-position: center center;
-                    background-size: 200px auto;
-                    background-attachment: fixed;
+                    background-color: #14081f;
+                    background-image: url('{logo_base64}'), linear-gradient(135deg, #14081f 0%, #1a0b2e 55%, #0d1526 100%);
+                    background-repeat: no-repeat, no-repeat;
+                    background-position: center center, center center;
+                    background-size: 200px auto, cover;
+                    background-attachment: fixed, fixed;
                     color: #ffffff;
                     text-align: center;
                 }}
@@ -15425,655 +16803,93 @@ class GatorrentApp(QtWidgets.QWidget):
         fallback_layout.addStretch()
 
         main_splitter.addWidget(fallback_widget)
+        self.browser_widget = fallback_widget
         self.browser_view = None
         log_event("[BROWSER] Using enhanced fallback browser widget with logo - WebEngine not available")
+
+    def _on_browser_load_finished(self, ok):
+        try:
+            hist = self.browser_view.history()
+            self.browser_back_btn.setEnabled(hist.canGoBack())
+            self.browser_forward_btn.setEnabled(hist.canGoForward())
+        except Exception:
+            pass
+        if ok:
+            self._browser_home_pending = False
+            self._browser_home_retried = False
+        elif getattr(self, '_browser_home_pending', False) and not getattr(
+                self, '_browser_home_retried', False):
+            # Home (setHtml) failed to present: retry exactly once
+            # instead of leaving a silent blank pane.
+            self._browser_home_retried = True
+            log_event("[BROWSER] Home load failed; retrying once")
+            QtCore.QTimer.singleShot(500, self.browser_go_home)
+        elif not ok:
+            self.status("Page failed to load - check the address or "
+                        "connection, then Refresh to retry.", "red")
 
     def navigate_to_url(self):
         """Navigate to URL from browser URL bar"""
         if hasattr(self, 'browser_view') and self.browser_view:
             url = self.browser_url_bar.text().strip()
-            if not url.startswith(('http://', 'https://')):
+            if not url or url in ("gatorrent://home", "home"):
+                self.browser_go_home()
+                return
+            if " " in url or "." not in url.split("/")[0]:
+                url = ("https://www.google.com/search?q="
+                       + urllib.parse.quote_plus(url))
+            elif not url.startswith(('http://', 'https://')):
                 url = f"https://{url}"
+            self._browser_home_pending = False
             self.browser_view.setUrl(QtCore.QUrl(url))
 
     def browser_go_home(self):
-        """Navigate to home page (Gatorrent styled page)"""
-        if hasattr(self, 'browser_view') and self.browser_view:
-            # Load the same styled HTML as initial page
-            logo_base64 = get_logo_base64()
+        """Navigate home: dashboard on the server-detected side.
 
-            # Create background style with logo
-            if logo_base64:
-                background_style = f'''
-                    body {{{{
-                        font-family: Arial, sans-serif;
-                        text-align: center;
-                        margin: 0;
-                        padding: 50px 20px;
-                        min-height: 100vh;
-                        background: linear-gradient(135deg, #1a1a2e 0%, #16213e 50%, #0f3460 100%);
-                        background-image: url('{logo_base64}');
-                        background-repeat: no-repeat;
-                        background-position: center center;
-                        background-size: 200px auto;
-                        background-attachment: fixed;
-                        color: #ffffff;
-                        position: relative;
-                    }}}}
-
-                    body::before {{{{
-                        content: '';
-                        position: fixed;
-                        top: 0;
-                        left: 0;
-                        right: 0;
-                        bottom: 0;
-                        background: url('{logo_base64}') center center no-repeat;
-                        background-size: 300px auto;
-                        opacity: 0.1;
-                        z-index: -1;
-                    }}}}
-                '''
-            else:
-                background_style = '''
-                    body {{
-                        font-family: Arial, sans-serif;
-                        text-align: center;
-                        margin: 0;
-                        padding: 50px 20px;
-                        min-height: 100vh;
-                        background: linear-gradient(135deg, #1a1a2e 0%, #16213e 50%, #0f3460 100%);
-                        color: #ffffff;
-                    }}
-                '''
-
-            logs_html = ""
-            try:
-                if LOG_FILE and os.path.exists(LOG_FILE):
-                    with open(LOG_FILE, 'r') as f:
-                        lines = f.readlines()[-200:]
-                    import html as _html
-                    logs_html = _html.escape(''.join(lines))
-            except Exception as _e:
-                logs_html = f"Failed to load logs: {_e}"
-
-            # Get server stats
-            server_stats = self.get_vps_server_stats()
-
-            home_html = f'''
-            <!DOCTYPE html>
-            <html>
-            <head>
-                <title>Gatorrent Browser - Home</title>
-                <meta charset="UTF-8">
-                <meta name="viewport" content="width=device-width, initial-scale=1.0">
-                <style>
-                    {background_style}
-
-                    .main-container {{
-                        display: flex;
-                        flex-direction: column;
-                        align-items: center;
-                        justify-content: flex-start;
-                        min-height: 100vh;
-                        padding: 20px;
-                        box-sizing: border-box;
-                    }}
-
-                    .content {{
-                        position: relative;
-                        z-index: 1;
-                        background: rgba(0, 0, 0, 0.4);
-                        border-radius: 20px;
-                        padding: 30px;
-                        margin: 20px auto;
-                        max-width: 900px;
-                        width: 100%;
-                        backdrop-filter: blur(15px);
-                        border: 1px solid rgba(138, 43, 226, 0.4);
-                        text-align: center;
-                        box-sizing: border-box;
-                        box-shadow: 0 8px 32px rgba(0, 0, 0, 0.3);
-                    }}
-
-                    .stats-grid {{
-                        display: grid;
-                        grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-                        gap: 15px;
-                        margin: 20px 0;
-                        justify-items: center;
-                        width: 100%;
-                    }}
-
-                    .stat-card {{
-                        background: rgba(138, 43, 226, 0.1);
-                        border: 1px solid rgba(138, 43, 226, 0.3);
-                        border-radius: 10px;
-                        padding: 15px;
-                        text-align: center;
-                        width: 100%;
-                        max-width: 200px;
-                        box-sizing: border-box;
-                        transition: all 0.3s ease;
-                    }}
-
-                    .stat-card:hover {{
-                        transform: translateY(-2px);
-                        box-shadow: 0 4px 15px rgba(138, 43, 226, 0.3);
-                        background: rgba(138, 43, 226, 0.15);
-                    }}
-
-                    .stat-value {{
-                        font-size: 1.8em;
-                        font-weight: bold;
-                        color: #ff6b35;
-                        margin-bottom: 5px;
-                    }}
-
-                    .stat-label {{
-                        font-size: 0.9em;
-                        color: #cccccc;
-                        opacity: 0.8;
-                    }}
-
-                    .vps-burnage {{
-                        background: rgba(255, 107, 53, 0.1);
-                        border: 1px solid rgba(255, 107, 53, 0.3);
-                        border-radius: 15px;
-                        padding: 20px;
-                        margin: 20px auto;
-                        text-align: center;
-                        max-width: 600px;
-                        transition: all 0.3s ease;
-                    }}
-
-                    .vps-burnage:hover {{
-                        background: rgba(255, 107, 53, 0.15);
-                        transform: translateY(-1px);
-                        box-shadow: 0 4px 15px rgba(255, 107, 53, 0.2);
-                    }}
-
-                    .burnage-title {{
-                        color: #ff6b35;
-                        font-weight: bold;
-                        margin-bottom: 10px;
-                    }}
-
-                    h1 {{
-                        color: #8a2be2;
-                        font-size: 2.5em;
-                        margin-bottom: 20px;
-                        text-shadow: 2px 2px 4px rgba(0,0,0,0.5);
-                    }}
-
-                    p {{
-                        color: #cccccc;
-                        font-size: 1.1em;
-                        line-height: 1.6;
-                        margin: 10px 0;
-                    }}
-
-                    .welcome {{
-                        color: #ffaa00;
-                        font-weight: bold;
-                    }}
-
-                    .instructions {{
-                        margin-top: 30px;
-                        padding-top: 20px;
-                        border-top: 1px solid rgba(138, 43, 226, 0.3);
-                        font-size: 0.9em;
-                        opacity: 0.8;
-                    }}
-
-                    .quick-links {{
-                        margin: 30px auto 20px;
-                        display: flex;
-                        justify-content: center;
-                        flex-wrap: wrap;
-                        gap: 15px;
-                        max-width: 500px;
-                    }}
-
-                    .quick-link {{
-                        background: rgba(138, 43, 226, 0.2);
-                        border: 1px solid #8a2be2;
-                        border-radius: 10px;
-                        padding: 12px 20px;
-                        text-decoration: none;
-                        color: #ffffff;
-                        transition: all 0.3s ease;
-                        font-weight: 500;
-                        box-shadow: 0 2px 8px rgba(138, 43, 226, 0.2);
-                    }}
-
-                    .quick-link:hover {{
-                        background: rgba(138, 43, 226, 0.4);
-                        transform: translateY(-3px);
-                        box-shadow: 0 4px 15px rgba(138, 43, 226, 0.4);
-                    }}
-                </style>
-            </head>
-            <body>
-                <div class="main-container">
-                    <div class="content">
-                        <h1>🐊 Welcome to Gatorrent</h1>
-                        <p class="welcome">Your integrated browser is ready!</p>
-
-                        <!-- System Overview -->
-                        <div style="margin: 20px 0; text-align: center;">
-                            <p style="font-size: 1.1em; color: #ffaa00; margin: 5px 0;">Live Network Statistics • Last Updated: {server_stats['last_updated']}</p>
-                            <p style="font-size: 0.9em; color: #ccc; margin: 5px 0;">Uptime: {server_stats['uptime_hours']:.1f} hours • Efficiency: {server_stats['processing_efficiency']:.1f}%</p>
-                        </div>
-
-                        <!-- VPS Burnage Info -->
-                        <div class="vps-burnage">
-                            <div class="burnage-title">💰 VPS Support Contribution ({server_stats['burnage_percentage']:.2f}%)</div>
-                            <p style="font-size: 0.9em; margin: 5px 0;">Supporting gatorrent.com hosting • Total contributed: {server_stats['total_burnage_contributed']:.4f} GAT</p>
-                            <p style="font-size: 0.8em; margin: 2px 0; opacity: 0.8;">Session contribution: {server_stats['burnage_session']:.4f} GAT</p>
-                        </div>
-
-                        <!-- Egg Allocation System -->
-                        <div style="background: rgba(138, 43, 226, 0.05); border: 1px solid rgba(138, 43, 226, 0.2); border-radius: 15px; padding: 20px; margin: 20px 0;">
-                            <h3 style="color: #8a2be2; text-align: center; margin-bottom: 15px;">🥚 Egg Allocation & Hash Validation ({server_stats['egg_allocation_percentage']:.2f}%)</h3>
-                            <p style="text-align: center; font-size: 0.9em; color: #ccc; margin-bottom: 20px;">Total Egg Allocation: {server_stats['egg_allocation_total']:.4f} GAT • Hash Power: {server_stats['hash_validation_power']:.1f} TH/s</p>
-
-                            <div class="stats-grid">
-                                <!-- DINO Eggs (Torrents) -->
-                                <div style="background: rgba(34, 139, 34, 0.1); border: 1px solid rgba(34, 139, 34, 0.3); border-radius: 10px; padding: 15px; text-align: center;">
-                                    <div style="font-size: 1.6em; color: #228B22; font-weight: bold; margin-bottom: 5px;">🦕 DINO Eggs</div>
-                                    <div style="font-size: 0.9em; color: #ccc; margin-bottom: 10px;">Torrent Downloads ({server_stats['dino_allocation_percentage']:.0f}%)</div>
-                                    <div style="font-size: 1.3em; color: #32CD32; font-weight: bold;">{server_stats['dino_eggs_processed']:,}</div>
-                                    <div style="font-size: 0.8em; color: #90EE90; margin: 5px 0;">Processed</div>
-                                    <div style="font-size: 0.8em; color: #98FB98;">{server_stats['dino_hash_power']:.1f} TH/s</div>
-                                    <div style="font-size: 0.8em; color: #98FB98;">{server_stats['dino_validation_rate']}</div>
-                                    <div style="font-size: 0.7em; color: #90EE90; margin-top: 5px;">Allocation: {server_stats['dino_allocation']:.4f} GAT</div>
-                                </div>
-
-                                <!-- CROC Eggs (Media) -->
-                                <div style="background: rgba(255, 140, 0, 0.1); border: 1px solid rgba(255, 140, 0, 0.3); border-radius: 10px; padding: 15px; text-align: center;">
-                                    <div style="font-size: 1.6em; color: #FF8C00; font-weight: bold; margin-bottom: 5px;">🐊 CROC Eggs</div>
-                                    <div style="font-size: 0.9em; color: #ccc; margin-bottom: 10px;">Media Downloads ({server_stats['croc_allocation_percentage']:.0f}%)</div>
-                                    <div style="font-size: 1.3em; color: #FFA500; font-weight: bold;">{server_stats['croc_eggs_processed']:,}</div>
-                                    <div style="font-size: 0.8em; color: #FFB347; margin: 5px 0;">Processed</div>
-                                    <div style="font-size: 0.8em; color: #FFCCCB;">{server_stats['croc_hash_power']:.1f} TH/s</div>
-                                    <div style="font-size: 0.8em; color: #FFCCCB;">{server_stats['croc_validation_rate']}</div>
-                                    <div style="font-size: 0.7em; color: #FFB347; margin-top: 5px;">Allocation: {server_stats['croc_allocation']:.4f} GAT</div>
-                                </div>
-                            </div>
-                        </div>
-
-                        <!-- Network & Power Processing Stats -->
-                        <div class="stats-grid">
-                            <div class="stat-card">
-                                <div class="stat-value">{server_stats['active_clients']}</div>
-                                <div class="stat-label">👥 Active Clients</div>
-                            </div>
-                            <div class="stat-card">
-                                <div class="stat-value">{server_stats['supporting_nodes']}</div>
-                                <div class="stat-label">🌐 Supporting Nodes</div>
-                            </div>
-                            <div class="stat-card">
-                                <div class="stat-value">{server_stats['total_siphon_power']:.1f} MW</div>
-                                <div class="stat-label">⚡ Siphon Power</div>
-                            </div>
-                            <div class="stat-card">
-                                <div class="stat-value">{server_stats['power_redistributed']:.1f} MW</div>
-                                <div class="stat-label">🔄 Redistributed</div>
-                            </div>
-                        </div>
-
-                        <!-- Traffic & Performance Stats -->
-                        <div class="stats-grid">
-                            <div class="stat-card">
-                                <div class="stat-value">{server_stats['traffic_rate']}</div>
-                                <div class="stat-label">🚀 Traffic Rate</div>
-                            </div>
-                            <div class="stat-card">
-                                <div class="stat-value">{server_stats['bandwidth_usage']}</div>
-                                <div class="stat-label">📊 Bandwidth Usage</div>
-                            </div>
-                            <div class="stat-card">
-                                <div class="stat-value">{server_stats['active_siphons']}</div>
-                                <div class="stat-label">🌊 Active Siphons</div>
-                            </div>
-                            <div class="stat-card">
-                                <div class="stat-value">{server_stats['siphon_percentage']:.1f}%</div>
-                                <div class="stat-label">💹 Siphon Rate</div>
-                            </div>
-                        </div>
-
-                        <!-- Dashboard Button - Prominent with Burnage Integration -->
-                        <div style="margin: 30px auto; text-align: center; max-width: 450px;">
-                            <button onclick="window.location.href='https://gatorrent.com/dashboard'" style="
-                                background: linear-gradient(135deg, #6a0dad 0%, #8a2be2 50%, #9932cc 100%);
-                                border: 2px solid #4b0082;
-                                border-radius: 12px;
-                                color: white;
-                                font-size: 18px;
-                                font-weight: bold;
-                                padding: 15px 30px;
-                                cursor: pointer;
-                                transition: all 0.3s ease;
-                                text-shadow: 1px 1px 2px rgba(0,0,0,0.5);
-                                box-shadow: 0 4px 15px rgba(138, 43, 226, 0.4);
-                                width: 100%;
-                            "
-                            onmouseover="this.style.transform='translateY(-3px) scale(1.02)'; this.style.boxShadow='0 6px 20px rgba(138, 43, 226, 0.6)';"
-                            onmouseout="this.style.transform='translateY(0px) scale(1.0)'; this.style.boxShadow='0 4px 15px rgba(138, 43, 226, 0.4)';">
-                                📈 GATORRENT DASHBOARD
-                            </button>
-                            <div style="margin-top: 15px; padding: 12px; background: rgba(138, 43, 226, 0.1); border: 1px solid rgba(138, 43, 226, 0.3); border-radius: 8px;">
-                                <p style="margin: 0; font-size: 0.9em; color: #d8bfd8; font-weight: bold;">💰 VPS Support: 11.33% Community Contribution</p>
-                                <p style="margin: 5px 0 0 0; font-size: 0.8em; opacity: 0.9; color: #ddd;">Total Contributed: {server_stats['total_burnage_contributed']:.4f} GAT</p>
-                                <p style="margin: 2px 0 0 0; font-size: 0.75em; opacity: 0.7; color: #ccc;">This session: {server_stats['burnage_session']:.4f} GAT • Supporting gatorrent.com hosting</p>
-                            </div>
-                        </div>
-
-                        <!-- Quick Navigation Links -->
-                        <div class="quick-links">
-                            <a href="https://www.google.com" class="quick-link">🔍 Google</a>
-                            <a href="https://www.youtube.com" class="quick-link">📺 YouTube</a>
-                            <a href="https://www.imdb.com" class="quick-link">🎬 IMDb</a>
-                            <a href="https://www2.thepiratebay3.to" class="quick-link">☠️ Pirate Bay</a>
-                        </div>
-
-                        <!-- Logs Overlay Button -->
-                        <div style="margin: 20px 0;">
-                            <button id="logsBtn" onclick="toggleLogs()" style="
-                                background: linear-gradient(135deg, #ff6b35 0%, #f7931e 50%, #ffaa00 100%);
-                                border: 2px solid #ff4500;
-                                border-radius: 8px;
-                                color: white;
-                                font-size: 14px;
-                                font-weight: bold;
-                                padding: 10px 20px;
-                                cursor: pointer;
-                                transition: all 0.3s ease;
-                                text-shadow: 1px 1px 2px rgba(0,0,0,0.5);
-                                box-shadow: 0 2px 10px rgba(255, 107, 53, 0.3);
-                            "
-                            onmouseover="this.style.transform='translateY(-2px)'; this.style.boxShadow='0 4px 15px rgba(255, 107, 53, 0.5)';"
-                            onmouseout="this.style.transform='translateY(0px)'; this.style.boxShadow='0 2px 10px rgba(255, 107, 53, 0.3)';">
-                                📄 VIEW LOGS
-                            </button>
-                        </div>
-
-                        <!-- Instructions -->
-                        <div class="instructions">
-                            <p><strong>Quick Start:</strong></p>
-                            <p>• Use the search buttons above for instant access</p>
-                            <p>• Enter any URL in the address bar</p>
-                            <p>• Click the home button to return here</p>
-                            <p>• All searches and downloads work seamlessly</p>
-                            <p>• <strong>11.33%</strong> of your GAT earnings support the VPS hosting</p>
-                        </div>
-                    </div>
-
-                    <!-- Floating Logs Overlay -->
-                    <div id="logsOverlay" style="
-                        display: none;
-                        position: fixed;
-                        right: 20px;
-                        bottom: 20px;
-                        width: 520px;
-                        height: 340px;
-                        background: rgba(0, 0, 0, 0.85);
-                        border: 1px solid rgba(255, 165, 0, 0.5);
-                        border-radius: 10px;
-                        box-shadow: 0 8px 24px rgba(0,0,0,0.6);
-                        z-index: 9999;
-                        backdrop-filter: blur(6px);
-                        overflow: hidden;
-                    ">
-                        <div style="display: flex; align-items: center; justify-content: space-between; padding: 10px 12px; background: rgba(255, 165, 0, 0.15); border-bottom: 1px solid rgba(255, 165, 0, 0.3);">
-                            <div style="color: #ffaa00; font-weight: bold;">📄 Session Logs (last 200 lines)</div>
-                            <button onclick="toggleLogs()" style="background: transparent; border: 1px solid rgba(255,255,255,0.2); color: #fff; border-radius: 4px; padding: 4px 8px; cursor: pointer;">✖</button>
-                        </div>
-                        <pre style="margin: 0; padding: 12px; color: #eaeaea; font-family: Menlo, Monaco, Consolas, 'Courier New', monospace; font-size: 12px; height: calc(100% - 44px); overflow: auto; white-space: pre-wrap;">{logs_html}</pre>
-                    </div>
-
-                    <script>
-                        function toggleLogs() {{
-                            var el = document.getElementById('logsOverlay');
-                            if (!el) return;
-                            var current = window.getComputedStyle(el).display;
-                            el.style.display = (current === 'none') ? 'block' : 'none';
-                        }}
-                    </script>
-                </div>
-            </body>
-            </html>
-            '''
-
-            self.browser_view.setHtml(home_html)
-
-    def get_vps_server_stats(self):
-        """Get VPS server statistics.
-
-        Only real values or explicit "no data" are reported. The old code
-        fabricated this whole panel with random.* (145-312 "active clients",
-        15-28 TH/s "hash power", 125-450 MB/s traffic, 124-876 h uptime...)
-        seeded per-minute so it looked stable. Anything with no real source
-        is now 0 / "no data" -- a server that does not exist cannot have
-        clients, hash power, or throughput.
+        Direct in-app pool detection (ping-verified client/peers,
+        verified rates, siphon/egging credit) plus the same signed
+        heartbeat verdict the live GitHub page shows. No VPS/burnage
+        panel and no gatorrent.com dashboard: the server is the pool.
         """
+        self._browser_home_pending = True
         try:
-            import psutil  # For real system stats
-
-            current_time = time.time()
-
-            # Calculate total GAT earnings for burnage calculation
-            total_gat_earned = 0.0
-            session_gat = 0.0
-            eggs_found_total = 0
-
-            # Get real stats from egg discovery system if available
-            if hasattr(self, 'egg_discovery_system') and self.egg_discovery_system:
-                discovery_stats = self.egg_discovery_system.get_discovery_stats()
-                lifetime_stats = discovery_stats.get('lifetime', {})
-                session_stats = discovery_stats.get('session', {})
-                total_gat_earned = lifetime_stats.get('total_gat_earned', 0.0)
-                session_gat = session_stats.get('gat_earned', 0.0)
-                eggs_found_total = lifetime_stats.get('total_eggs_found', 0)
-
-            # Get real stats from GAT wallet if available
-            try:
-                wallet_path = os.path.join(os.path.dirname(__file__), "GAT_Coin", "wallet_config.json")
-                if os.path.exists(wallet_path):
-                    with open(wallet_path, 'r') as f:
-                        wallet_data = json.load(f)
-                        wallet_balance = wallet_data.get("balance", 0.0)
-                        total_gat_earned = max(total_gat_earned, wallet_balance)
-            except:
-                pass
-
-            # Get real VPS burnage data
-            burnage_data = self.get_total_vps_burnage()
-            vps_burnage = burnage_data['total_contributed']
-            session_burnage = burnage_data['session_contributed']
-
-            # Calculate egg allocation percentages (88.67% remaining)
-            egg_allocation_total = total_gat_earned * 0.8867
-
-            # DINO eggs (torrent downloads) - typically 60% of egg allocation
-            dino_allocation = egg_allocation_total * 0.60
-            # No per-type egg counts exist anywhere (the discovery system
-            # tracks only a combined total, exposed as eggs_found_total
-            # below), and no hash power is measured anywhere: 0, not a
-            # random 1250-1890 eggs / 15-28 TH/s.
-            dino_eggs_processed = 0
-            dino_hash_power = 0.0  # TH/s (none measured)
-
-            # CROC eggs (media downloads) - typically 40% of egg allocation
-            croc_allocation = egg_allocation_total * 0.40
-            croc_eggs_processed = 0
-            croc_hash_power = 0.0  # TH/s (none measured)
-
-            # Real network and system statistics where possible
-            try:
-                # This app knows exactly one client: itself. There is no
-                # server reporting other clients, and Node Connect never
-                # contacts a peer, so supporting nodes are 0 (not 23-67).
-                active_clients = 1
-                supporting_nodes = 0
-
-                # Real system load (psutil only -- no random jitter).
-                cpu_percent = psutil.cpu_percent(interval=0.1)
-                memory = psutil.virtual_memory()
-
-                # No power is measured anywhere: siphon "MW" was fiction
-                # (1 MB ~= 0.1 mW in a doc, never measured). Report 0.
-                total_siphon_power = 0.0
-                power_redistributed = 0.0
-                # Local resource-headroom figure from real memory usage
-                # (deterministic, no 85% floor, no jitter) -- NOT a measured
-                # network efficiency.
-                processing_efficiency = max(0.0, min(100.0, 100.0 - (memory.percent * 0.5)))
-
-                # Real whole-machine traffic rate from the live network
-                # stats when fresh, else no data (never an invented number).
-                traffic_rate = "no data"
-                bandwidth_usage = "no data"
+            if hasattr(self, 'browser_view') and self.browser_view:
+                logs_text = ""
                 try:
-                    net_stats = getattr(self, 'network_stats', {}) or {}
-                    last_update = net_stats.get('last_update', 0)
-                    if last_update and (current_time - last_update) < 10:
-                        net_io = psutil.net_io_counters()
-                        time_delta = current_time - last_update
-                        if time_delta > 0:
-                            down_bps = (net_io.bytes_recv - net_stats.get('last_bytes_recv', net_io.bytes_recv)) / time_delta
-                            up_bps = (net_io.bytes_sent - net_stats.get('last_bytes_sent', net_io.bytes_sent)) / time_delta
-                            if FORMAT_UTILS_AVAILABLE:
-                                traffic_rate = (f"↓{format_speed(down_bps)} "
-                                                f"↑{format_speed(up_bps)}")
-                            else:
-                                traffic_rate = f"↓{down_bps / 1024:.1f} KBps ↑{up_bps / 1024:.1f} KBps"
-                except Exception:
-                    traffic_rate = "no data"
+                    if LOG_FILE and os.path.exists(LOG_FILE):
+                        with open(LOG_FILE, 'r') as f:
+                            logs_text = ''.join(f.readlines()[-200:])
+                except Exception as _e:
+                    logs_text = f"Failed to load logs: {_e}"
+                if BROWSER_DASHBOARD_AVAILABLE:
+                    stats = pool_dashboard_stats(getattr(self, 'pool_client', None))
+                    home_html = render_browser_home_html(
+                        stats, logo_base64=get_logo_base64() or "",
+                        logs_text=logs_text)
+                else:
+                    home_html = (
+                        "<!DOCTYPE html><html><body style='font-family:Arial;"
+                        "background:#1a1a2e;color:#fff;text-align:center;"
+                        "padding:50px'><h1>🐊 Welcome to Gatorrent</h1>"
+                        "<p>Pool dashboard module unavailable; detection "
+                        "not shown rather than invented.</p>"
+                        f"<p><a style='color:#ffaa00' href='{DASHBOARD_URL}'>"
+                        "Open the live Gatorrent page</a></p></body></html>")
+                self.browser_view.setHtml(home_html)
 
-            except ImportError:
-                # psutil not available: real values unavailable, report none.
-                active_clients = 1
-                supporting_nodes = 0
-                total_siphon_power = 0.0
-                power_redistributed = 0.0
-                processing_efficiency = 0.0
-                traffic_rate = "no data"
-                bandwidth_usage = "no data"
-
-            # Real siphon system stats
-            siphon_active = False
-            active_siphons = 0
-            siphon_percentage = 0.0
-
-            if hasattr(self, 'egging_siphon_manager') and self.egging_siphon_manager:
-                siphon_active = True
-                active_siphons = len(getattr(self.egging_siphon_manager, 'active_siphons', {}))
-                siphon_percentage = getattr(self.egging_siphon_manager, 'siphon_percentage', 2.0)
-
-            # Get real uptime from application start time
-            uptime_hours = 0.0
-            if hasattr(self, 'app_start_time'):
-                uptime_seconds = current_time - self.app_start_time
-                uptime_hours = uptime_seconds / 3600.0
-            # else: no start time recorded -- 0.0, not an invented 124-876 h.
-
-            return {
-                # VPS Burnage (11.33%)
-                'total_burnage_contributed': vps_burnage,
-                'burnage_percentage': 11.33,
-                'burnage_session': session_burnage,
-
-                # Egg Allocation (88.67%)
-                'egg_allocation_total': egg_allocation_total,
-                'egg_allocation_percentage': 88.67,
-
-                # DINO Eggs (Torrents) - 60% of egg allocation
-                'dino_eggs_processed': dino_eggs_processed,
-                'dino_allocation': dino_allocation,
-                'dino_allocation_percentage': 60.0,
-                'dino_hash_power': dino_hash_power,
-                'dino_validation_rate': 'no data',
-                # Combined real egg count (no DINO/CROC split exists).
-                'eggs_found_total': eggs_found_total,
-
-                # CROC Eggs (Media Downloads) - 40% of egg allocation
-                'croc_eggs_processed': croc_eggs_processed,
-                'croc_allocation': croc_allocation,
-                'croc_allocation_percentage': 40.0,
-                'croc_hash_power': croc_hash_power,
-                'croc_validation_rate': 'no data',
-
-                # Network Stats
-                'active_clients': active_clients,
-                'supporting_nodes': supporting_nodes,
-                'total_network_nodes': active_clients + supporting_nodes,
-
-                # Power Processing Stats
-                'total_siphon_power': total_siphon_power,
-                'power_redistributed': power_redistributed,
-                'processing_efficiency': processing_efficiency,
-                'hash_validation_power': dino_hash_power + croc_hash_power,
-
-                # Traffic Stats
-                'traffic_rate': traffic_rate,
-                'bandwidth_usage': bandwidth_usage,
-
-                # Siphon System
-                'siphon_active': siphon_active,
-                'active_siphons': active_siphons,
-                'siphon_percentage': siphon_percentage,
-
-                # Real-time status
-                'last_updated': time.strftime('%H:%M:%S'),
-                'uptime_hours': uptime_hours,
-
-                # Real system resource usage
-                'cpu_usage': f"{cpu_percent:.1f}%" if 'cpu_percent' in locals() else "N/A",
-                'memory_usage': f"{memory.percent:.1f}%" if 'memory' in locals() else "N/A",
-                'disk_usage': "N/A",  # Can be added later
-
-                # Enhanced network metrics (no server exists to measure these)
-                'total_network_throughput': 'no data',
-                'daily_contributions': 'no data',
-                'network_efficiency': f"{processing_efficiency:.1f}%"
-            }
-
-        except Exception as e:
-            log_event(f"[ERROR] Failed to get VPS server stats: {e}")
-            # Return default stats if there's an error
-            return {
-                'total_burnage_contributed': 0.0,
-                'burnage_percentage': 11.33,
-                'burnage_session': 0.0,
-                'egg_allocation_total': 0.0,
-                'egg_allocation_percentage': 88.67,
-                'dino_eggs_processed': 0,
-                'dino_allocation': 0.0,
-                'dino_allocation_percentage': 60.0,
-                'dino_hash_power': 0.0,
-                'dino_validation_rate': '0.0 validations/sec',
-                'croc_eggs_processed': 0,
-                'croc_allocation': 0.0,
-                'croc_allocation_percentage': 40.0,
-                'croc_hash_power': 0.0,
-                'croc_validation_rate': '0.0 validations/sec',
-                'active_clients': 0,
-                'supporting_nodes': 0,
-                'total_network_nodes': 0,
-                'total_siphon_power': 0.0,
-                'power_redistributed': 0.0,
-                'processing_efficiency': 0.0,
-                'hash_validation_power': 0.0,
-                'traffic_rate': '0.0 MB/s',
-                'bandwidth_usage': '0.0%',
-                'siphon_active': False,
-                'active_siphons': 0,
-                'siphon_percentage': 0.0,
-                'last_updated': time.strftime('%H:%M:%S'),
-                'uptime_hours': 0.0
-            }
+            if hasattr(self, 'browser_url_bar'):
+                self.browser_url_bar.setText('gatorrent://home')
+        except Exception as _home_error:
+            log_event(f'[ERROR] Browser home failed: {_home_error}')
+            try:
+                self.browser_view.setHtml(
+                    '<!DOCTYPE html><html><body style="font-family:Arial;'
+                    'background:#14081f;color:#fff;text-align:center;'
+                    'padding:50px"><h1>🐊 Welcome to Gatorrent</h1>'
+                    '<p>Pool dashboard failed to render; press Home to retry.</p>'
+                    '</body></html>')
+            except Exception:
+                self.status('Browser home failed to load - press Home to retry.', 'red')
 
     def contribute_to_vps_burnage(self, gat_amount):
         """Contribute 11.33% of GAT earnings to VPS hosting support"""
@@ -16473,10 +17289,11 @@ class GatorrentApp(QtWidgets.QWidget):
     # ---------- Search & Browser Methods ----------
     def search_imdb(self):
         """Search IMDB in integrated browser with video support"""
+        self.ensure_browser_pane_visible()
         if hasattr(self, 'browser_view') and self.browser_view:
             search_term = self.search_bar.text().strip()
             if search_term:
-                url = f"https://www.imdb.com/find?q={search_term}"
+                url = "https://www.imdb.com/find?q=" + urllib.parse.quote_plus(search_term)
             else:
                 url = "https://www.imdb.com"
 
@@ -16490,10 +17307,11 @@ class GatorrentApp(QtWidgets.QWidget):
 
     def search_youtube(self):
         """Search YouTube in integrated browser"""
+        self.ensure_browser_pane_visible()
         if hasattr(self, 'browser_view') and self.browser_view:
             search_term = self.search_bar.text().strip()
             if search_term:
-                url = f"https://www.youtube.com/results?search_query={search_term}"
+                url = "https://www.youtube.com/results?search_query=" + urllib.parse.quote_plus(search_term)
             else:
                 url = "https://www.youtube.com"
             self.browser_view.setUrl(QtCore.QUrl(url))
@@ -16503,10 +17321,11 @@ class GatorrentApp(QtWidgets.QWidget):
 
     def search_pirate_bay(self):
         """Search Pirate Bay in integrated browser"""
+        self.ensure_browser_pane_visible()
         if hasattr(self, 'browser_view') and self.browser_view:
             search_term = self.search_bar.text().strip()
             if search_term:
-                url = f"https://www2.thepiratebay3.to/s/?q={search_term}"
+                url = "https://www2.thepiratebay3.to/s/?q=" + urllib.parse.quote_plus(search_term)
             else:
                 url = "https://www2.thepiratebay3.to"
             self.browser_view.setUrl(QtCore.QUrl(url))
@@ -16516,10 +17335,11 @@ class GatorrentApp(QtWidgets.QWidget):
 
     def search_google(self):
         """Search Google in integrated browser"""
+        self.ensure_browser_pane_visible()
         if hasattr(self, 'browser_view') and self.browser_view:
             search_term = self.search_bar.text().strip()
             if search_term:
-                url = f"https://www.google.com/search?q={search_term}"
+                url = "https://www.google.com/search?q=" + urllib.parse.quote_plus(search_term)
             else:
                 url = "https://www.google.com"
             self.browser_view.setUrl(QtCore.QUrl(url))
@@ -16548,7 +17368,7 @@ class GatorrentApp(QtWidgets.QWidget):
                 "• MetaMask integration\n"
                 "• WalletConnect protocol\n"
                 "• Hardware wallet support\n\n"
-                "Coming soon in the next update!"
+                "External wallet connection is not available in this build; in-platform credit is retained."
             )
             log_event("[BROWSER_WALLET] Connect wallet requested")
         except Exception as e:
@@ -16618,29 +17438,24 @@ class GatorrentApp(QtWidgets.QWidget):
             log_event(f"[ERROR] Browser GAT balance check failed: {e}")
 
     def browser_view_dino_tokens(self):
-        """View DINO tokens from browser interface"""
+        counts = self.get_unclaimed_counts()
         QtWidgets.QMessageBox.information(
             self, "DINO Tokens",
-            "🦕 DINO Token Portfolio\n\n"
-            "DINO tokens are earned through:\n"
-            "• Advanced egg hatching (DINO evolution)\n"
-            "• Node governance participation\n"
-            "• Premium subscription bonuses\n\n"
-            "Full token management available in client panel."
-        )
+            "DINO (in-platform credit)\n\n"
+            f"Pending DINOs: {counts['dinos']}\n"
+            f"DINO credit: {counts['dino_tokens']:.4f}\n\n"
+            "DINO is not deployed on-chain and has no market price; "
+            "credit is retained in-platform.")
         log_event("[BROWSER_WALLET] DINO tokens viewed")
 
     def browser_view_croc_tokens(self):
-        """View CROC tokens from browser interface"""
+        counts = self.get_unclaimed_counts()
         QtWidgets.QMessageBox.information(
             self, "CROC Tokens",
-            "🐊 CROC Token Portfolio\n\n"
-            "CROC tokens are earned through:\n"
-            "• Basic egg hatching (CROC evolution)\n"
-            "• Download milestone rewards\n"
-            "• Community participation\n\n"
-            "Full token management available in client panel."
-        )
+            "CROC (in-platform credit)\n\n"
+            f"Pending CROCs: {counts['crocs']}\n\n"
+            "CROC is not deployed on-chain and has no market price; "
+            "credit is retained in-platform.")
         log_event("[BROWSER_WALLET] CROC tokens viewed")
 
     def browser_view_portfolio(self):
@@ -16673,21 +17488,15 @@ class GatorrentApp(QtWidgets.QWidget):
         try:
             if hasattr(self, 'node_system') and self.node_system:
                 # Show available nodes
-                available_nodes = [
-                    "Node-Alpha (5% luck bonus)",
-                    "Node-Beta (10% luck bonus)",
-                    "Node-Gamma (15% luck bonus)",
-                    "Node-Premium (25% luck bonus - Premium only)"
-                ]
+                available_nodes = []  # no nodes exist to connect to
 
                 node_list = "\n".join([f"• {node}" for node in available_nodes])
 
                 QtWidgets.QMessageBox.information(
                     self, "Connect to Node",
-                    f"🔌 Available Nodes\n\n"
-                    f"{node_list}\n\n"
-                    "Use the full Node Connect dialog (⚙️ Node Settings) "
-                    "for complete node management."
+                    "Node Connect\n\n"
+                    "No nodes are available to connect to in this "
+                    "build, and connecting grants no bonus."
                 )
             else:
                 QtWidgets.QMessageBox.information(
@@ -16725,17 +17534,18 @@ class GatorrentApp(QtWidgets.QWidget):
             log_event(f"[ERROR] Browser node status failed: {e}")
 
     def browser_network_health(self):
-        """Show network health from browser interface"""
+        stats = {}
+        try:
+            if BROWSER_DASHBOARD_AVAILABLE:
+                stats = pool_dashboard_stats(getattr(self, 'pool_client', None))
+        except Exception:
+            stats = {}
         QtWidgets.QMessageBox.information(
             self, "Network Health",
-            "⚡ Gatorrent Network Health\n\n"
-            "Network Status: Operational\n"
-            "Connected Nodes: Variable\n"
-            "Avg Response Time: <100ms\n"
-            "Green Egg Processing: Active\n\n"
-            "Real-time network statistics available\n"
-            "through the full Node Connect dialog."
-        )
+            "Gatorrent Network Health\n\n"
+            f"Pool status: {stats.get('status', 'unknown')}\n"
+            f"Peers seen: {stats.get('peers', 'unknown')}\n\n"
+            "Only measured pool state is shown; nothing is estimated.")
         log_event("[BROWSER_NODE] Network health viewed")
 
     def browser_green_eggs_governance(self):
@@ -17225,7 +18035,7 @@ class GatorrentApp(QtWidgets.QWidget):
     def open_dashboard(self):
         """Open Gatorrent Dashboard website in integrated browser"""
         try:
-            dashboard_url = "https://gatorrent.com/dashboard"  # Replace with actual dashboard URL
+            dashboard_url = DASHBOARD_URL  # Live public page: pool detected side
 
             if hasattr(self, 'browser_view') and self.browser_view:
                 # Load dashboard in integrated browser
@@ -17507,6 +18317,17 @@ class GatorrentApp(QtWidgets.QWidget):
             QMessageBox.warning(self, "No Selection", "No torrent found to start.")
             return
 
+        # Media and folder items never go through the torrent path:
+        # it deleted their folder, then failed on the media string.
+        if getattr(target, 'is_folder', False):
+            QMessageBox.information(
+                self, "Folder Item",
+                "This is an imported folder; there is nothing to download.")
+            return
+        if getattr(target, 'is_media', False):
+            target.resume()
+            return
+
         # Check if torrent is already running
         if hasattr(target, 'worker') and target.worker.isRunning() and target.worker.running:
             # Try to resume if paused
@@ -17524,9 +18345,11 @@ class GatorrentApp(QtWidgets.QWidget):
         res = QMessageBox.question(
             self,
             "Download Torrent",
-            f"Download (or re-download) torrent:\n\n{name}\n\nThis will start/restart the download. Continue?",
+            f"Download (or re-download) torrent:\n\n{name}\n\n"
+            f"Re-downloading deletes this folder first:\n"
+            f"{os.path.join(self.cfg.get('download_path', DEFAULT_DOWNLOADS), name)}\n\nContinue?",
             QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.Yes
+            QMessageBox.No
         )
         if res != QMessageBox.Yes:
             return
@@ -17689,18 +18512,23 @@ class GatorrentApp(QtWidgets.QWidget):
         )
 
     def open_settings(self):
-        dlg = SettingsDialog(self); dlg.exec_()
-        if self.cfg.get("first_run",True):
-            self.show_tutorial(); self.cfg["first_run"]=False; save_config(self.cfg)
+        # WA_DeleteOnClose: parented dialogs otherwise leak forever,
+        # timers included -- every reopen added another permanent
+        # 2 s siphon poller on a hidden widget tree.
+        dlg = SettingsDialog(self)
+        dlg.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+        dlg.exec_()
 
     # ---------- Trash ----------
     def open_trash(self):
         dlg = TrashDialog(self)
+        dlg.setAttribute(QtCore.Qt.WA_DeleteOnClose)
         dlg.exec_()
 
     def open_egging_logs(self):
         """Open the trash & logs dialog and switch to the egging logs tab"""
         dlg = TrashDialog(self)
+        dlg.setAttribute(QtCore.Qt.WA_DeleteOnClose)
         # Switch to the egging logs tab (index 2: Trash=0, Logs=1, Egging Logs=2, Donations=3)
         dlg.tab_widget.setCurrentIndex(2)
         dlg.exec_()
@@ -18113,11 +18941,136 @@ class GatorrentApp(QtWidgets.QWidget):
         log_event(f"[PAYPAL] Opened PayPal donation link: {paypal_link}")
 
     def eventFilter(self, obj, event):
-        """Handle ESC key to close donation panel"""
+        """Downloads-list wheel scrolling + ESC closes donation panel.
+
+        Installed at application level (see __init__), so this runs
+        before any download-row child widget can swallow the wheel.
+        The scrollbar is moved DIRECTLY: re-sending the wheel event
+        object to the scroll viewport (the previous fix) passed
+        synthetic tests but still left Gary able to scroll only from
+        the very left of the list on the Mac, and Qt's scroll area
+        ignores pixelDelta-only trackpad events entirely. Direct
+        movement handles mouse-wheel angleDelta, precise trackpad
+        pixelDelta, and small fractional angle deltas alike, from
+        every pixel of every row.
+        """
+        if event.type() == QtCore.QEvent.Wheel:
+            scroll_area = getattr(self, 'scroll_area', None)
+            if scroll_area is not None and isinstance(
+                    obj, QtWidgets.QWidget):
+                # Act for every widget inside the downloads list,
+                # INCLUDING its scrollbars: native QScrollBar wheel
+                # handling ignores pixelDelta-only trackpad events
+                # entirely (probed: pixelDelta (0,-40) over the bar
+                # moved it 0), so excluding the bar left the whole
+                # right edge dead under a Mac trackpad (Gary,
+                # 2026-12-18: whole right half cannot scroll).
+                widget = obj
+                inside = False
+                while isinstance(widget, QtWidgets.QWidget):
+                    if widget is scroll_area:
+                        inside = True
+                        break
+                    widget = widget.parentWidget()
+                if not inside:
+                    # Pointer-position routing: wheel delivered to a
+                    # widget that is not a downloads descendant (the
+                    # splitter handle / gutter at the extreme right
+                    # of the download section, or an overlay sitting
+                    # over the list) still scrolls the list when the
+                    # pointer is physically over the downloads rect
+                    # or the narrow splitter strip immediately to
+                    # its right. Vertically bounded to the list, so
+                    # the browser pane and other controls keep their
+                    # own wheel behaviour.
+                    try:
+                        top_left = scroll_area.mapToGlobal(
+                            QtCore.QPoint(0, 0))
+                        rect = QtCore.QRect(
+                            top_left, scroll_area.size())
+                        splitter = getattr(
+                            self, 'main_splitter', None)
+                        strip = 8
+                        if splitter is not None:
+                            strip = max(strip,
+                                        splitter.handleWidth() + 4)
+                        rect.setRight(rect.right() + strip)
+                        inside = rect.contains(event.globalPos())
+                    except Exception:
+                        inside = False
+                if inside:
+                    # Ctrl+wheel is a zoom gesture, not a scroll.
+                    if event.modifiers() & QtCore.Qt.ControlModifier:
+                        return super().eventFilter(obj, event)
+                    pixel = event.pixelDelta()
+                    angle = event.angleDelta()
+                    if event.modifiers() & QtCore.Qt.ShiftModifier:
+                        orientation = QtCore.Qt.Horizontal
+                    elif abs(angle.x()) > abs(angle.y()) or (
+                            angle.y() == 0
+                            and abs(pixel.x()) > abs(pixel.y())):
+                        orientation = QtCore.Qt.Horizontal
+                    else:
+                        orientation = QtCore.Qt.Vertical
+                    bar = (scroll_area.horizontalScrollBar()
+                           if orientation == QtCore.Qt.Horizontal
+                           else scroll_area.verticalScrollBar())
+                    # A disabled scrollbar means the guided tour's
+                    # scroll-lock is on; swallow, never fight it.
+                    if not bar.isEnabled():
+                        return True
+                    if orientation == QtCore.Qt.Horizontal:
+                        pixel_delta, angle_delta = pixel.x(), angle.x()
+                        if pixel_delta == 0 and angle_delta == 0:
+                            # Shift+vertical wheel scrolls sideways.
+                            pixel_delta, angle_delta = pixel.y(), angle.y()
+                    else:
+                        pixel_delta, angle_delta = pixel.y(), angle.y()
+                    # Pick the delta that matches the device: a
+                    # trackpad gesture (scroll phase present) is
+                    # precise pixelDelta, 1:1. A mouse notch (no
+                    # phase) is angleDelta -- some Mac mouse paths
+                    # also attach a small pixelDelta, and taking
+                    # that alone reduced a whole notch to a pixel
+                    # or two, indistinguishable from not scrolling.
+                    if pixel_delta and event.phase() != \
+                            QtCore.Qt.NoScrollPhase:
+                        move = -float(pixel_delta)
+                    elif angle_delta:
+                        lines = QtWidgets.QApplication.wheelScrollLines()
+                        move = (-angle_delta / 120.0) * lines \
+                            * bar.singleStep()
+                    elif pixel_delta:
+                        move = -float(pixel_delta)
+                    else:
+                        move = 0.0  # e.g. ScrollBegin/End phase only
+                    # Keep the fractional part so a stream of small
+                    # trackpad deltas is never rounded away to zero.
+                    remainder = getattr(
+                        self, '_downloads_wheel_remainder', None)
+                    if remainder is None:
+                        remainder = self._downloads_wheel_remainder = {
+                            QtCore.Qt.Vertical: 0.0,
+                            QtCore.Qt.Horizontal: 0.0}
+                    total = remainder.get(orientation, 0.0) + move
+                    whole = int(total)
+                    remainder[orientation] = total - whole
+                    if whole:
+                        bar.setValue(bar.value() + whole)
+                    event.accept()
+                    return True
         if event.type() == QtCore.QEvent.KeyPress and event.key() == QtCore.Qt.Key_Escape:
-            if self.donation_panel and self.donation_panel.isVisible():
-                self.hide_donation_panel()
-                return True
+            # Application-level filter: only take ESC from inside this
+            # window, never from a dialog or another window.
+            widget = obj
+            while isinstance(widget, QtWidgets.QWidget):
+                if widget is self:
+                    if self.donation_panel \
+                            and self.donation_panel.isVisible():
+                        self.hide_donation_panel()
+                        return True
+                    break
+                widget = widget.parentWidget()
         return super().eventFilter(obj, event)
 
     def resizeEvent(self, event):
@@ -18134,12 +19087,7 @@ class GatorrentApp(QtWidgets.QWidget):
 
         # Reposition active notification if it exists
         if hasattr(self, 'active_notification') and self.active_notification:
-            notification_width = self.active_notification.width()
-            notification_height = self.active_notification.height()
-            margin = 20
-            x = max(margin, self.width() - notification_width - margin)
-            y = margin
-            self.active_notification.move(x, y)
+            self._position_notification(self.active_notification)
 
     def reposition_donation_panel(self):
         """Reposition the donation panel when window is resized"""
@@ -18159,121 +19107,159 @@ class GatorrentApp(QtWidgets.QWidget):
 
         self.donation_panel.setGeometry(x, y, panel_width, panel_height)
 
-    def show_notification(self, message, notification_type="info", duration=3000):
-        """Show corner notification popup if notifications are enabled"""
-        if not self.notifications_enabled:
-            return
+    def _position_notification(self, popup):
+        """Bottom-right toast position, clear of the toolbar rows at
+        the top and of the bottom controls / status line."""
+        margin = 20
+        x = max(margin, self.width() - popup.width() - margin)
+        y = max(margin, self.height() - popup.height() - 64)
+        popup.move(x, y)
 
-        # Queue notification if another is active
+    def show_notification(self, message, notification_type="info", duration=3000):
+        """Show corner notification popup if notifications are enabled.
+
+        Unobstructed by design: text wraps inside the window (never
+        trails off or clips), the popup carries a close button and
+        takes no keyboard focus, identical repeats are coalesced
+        instead of queueing a storm, and the queue is short so stale
+        popups cannot replay over the app for a minute.
+        """
+        if not getattr(self, "notifications_enabled", True):
+            return
+        message = str(message)
+        duration = max(1500, min(int(duration or 3000), 10000))
+        if not hasattr(self, "notification_queue"):
+            self.notification_queue = []
+            self.active_notification = None
+        active_msg = getattr(self.active_notification, "_message", None) \
+            if self.active_notification else None
+        if message == active_msg or any(
+                m == message for m, _t, _d in self.notification_queue):
+            return  # coalesce repeats
         if self.active_notification:
+            if len(self.notification_queue) >= 5:
+                del self.notification_queue[:len(self.notification_queue) - 4]
             self.notification_queue.append((message, notification_type, duration))
             return
-
         self._show_notification_popup(message, notification_type, duration)
 
     def _show_notification_popup(self, message, notification_type, duration):
         """Show the actual notification popup"""
-        self.active_notification = QtWidgets.QFrame(self)
-        self.active_notification.setObjectName("NotificationPopup")
+        popup = QtWidgets.QFrame(self)
+        popup.setObjectName("NotificationPopup")
+        popup._message = message
+        popup.setAccessibleName("Notification: " + message)
+        popup.setToolTip("Notification — click \u00d7 to dismiss")
+        self.active_notification = popup
 
-        # Get theme-specific colors
         current_theme = getattr(self, 'current_theme', 'dark')
-
-        if current_theme == "dark":
-            if notification_type == "success":
-                bg_color = "rgba(45, 90, 45, 240)"
-                border_color = "#4caf50"
-                text_color = "#ffffff"
-            elif notification_type == "error":
-                bg_color = "rgba(90, 45, 45, 240)"
-                border_color = "#f44336"
-                text_color = "#ffffff"
-            else:  # info
-                bg_color = "rgba(45, 74, 90, 240)"
-                border_color = "#6a0dad"
-                text_color = "#ffffff"
-        elif current_theme == "light":
-            if notification_type == "success":
-                bg_color = "rgba(212, 237, 218, 240)"
-                border_color = "#28a745"
-                text_color = "#155724"
-            elif notification_type == "error":
-                bg_color = "rgba(248, 215, 218, 240)"
-                border_color = "#dc3545"
-                text_color = "#721c24"
-            else:  # info
-                bg_color = "rgba(209, 236, 241, 240)"
-                border_color = "#1aa6a6"
-                text_color = "#0c5460"
-        else:  # grey theme
-            if notification_type == "success":
-                bg_color = "rgba(60, 90, 60, 240)"
-                border_color = "#5cb85c"
-                text_color = "#ffffff"
-            elif notification_type == "error":
-                bg_color = "rgba(90, 60, 60, 240)"
-                border_color = "#d9534f"
-                text_color = "#ffffff"
-            else:  # info
-                bg_color = "rgba(60, 60, 90, 240)"
-                border_color = "#999999"
-                text_color = "#e8e8e8"
-
-        self.active_notification.setStyleSheet(f"""
+        palettes = {
+            "dark": {"success": ("rgba(45, 90, 45, 245)", "#4caf50", "#ffffff"),
+                     "error": ("rgba(90, 45, 45, 245)", "#f44336", "#ffffff"),
+                     "info": ("rgba(45, 74, 90, 245)", "#6a0dad", "#ffffff")},
+            "light": {"success": ("rgba(212, 237, 218, 245)", "#28a745", "#155724"),
+                      "error": ("rgba(248, 215, 218, 245)", "#dc3545", "#721c24"),
+                      "info": ("rgba(209, 236, 241, 245)", "#1aa6a6", "#0c5460")},
+            "grey": {"success": ("rgba(60, 90, 60, 245)", "#5cb85c", "#ffffff"),
+                     "error": ("rgba(90, 60, 60, 245)", "#d9534f", "#ffffff"),
+                     "info": ("rgba(60, 60, 90, 245)", "#999999", "#e8e8e8")},
+        }
+        bg_color, border_color, text_color = palettes.get(
+            current_theme, palettes["dark"]).get(
+                notification_type, palettes.get(
+                    current_theme, palettes["dark"])["info"])
+        popup.setStyleSheet(f"""
             QFrame#NotificationPopup {{
                 background-color: {bg_color};
                 border: 2px solid {border_color};
                 border-radius: 8px;
-                padding: 10px;
             }}
-            QLabel {{
-                color: {text_color};
-                font-weight: bold;
-                font-size: 12px;
-            }}
+            QLabel {{ color: {text_color}; font-weight: bold; font-size: 12px; }}
+            QPushButton {{ color: {text_color}; border: none;
+                           font-weight: bold; font-size: 14px; padding: 0 2px; }}
         """)
 
-        layout = QtWidgets.QHBoxLayout(self.active_notification)
-        layout.setContentsMargins(10, 8, 10, 8)
-
-        # Message label without word wrap - let it trail off screen
+        layout = QtWidgets.QHBoxLayout(popup)
+        layout.setContentsMargins(10, 8, 6, 8)
+        layout.setSpacing(6)
         label = QtWidgets.QLabel(message)
-        label.setWordWrap(False)  # Don't wrap, let it trail off
+        label.setWordWrap(True)  # wrap inside the popup, never clip
         label.setAlignment(QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter)
-        layout.addWidget(label)
+        label.setFocusPolicy(QtCore.Qt.NoFocus)
+        layout.addWidget(label, 1)
+        close_btn = QtWidgets.QPushButton("\u00d7")
+        close_btn.setObjectName("NotificationClose")
+        close_btn.setAccessibleName("Dismiss notification")
+        close_btn.setToolTip("Dismiss")
+        close_btn.setFocusPolicy(QtCore.Qt.NoFocus)  # never steal typing
+        close_btn.setFixedSize(22, 22)
+        close_btn.clicked.connect(self._hide_notification_popup)
+        layout.addWidget(close_btn, 0, QtCore.Qt.AlignTop)
 
-        # Calculate size based on actual text width (don't constrain)
-        font_metrics = QtGui.QFontMetrics(label.font())
-        text_width = font_metrics.horizontalAdvance(message)
-        text_height = font_metrics.height()
+        # Size from the real (bold 12px) font, wrapped to fit the
+        # window: short messages stay small, long torrent names wrap
+        # onto more lines instead of running off the edge.
+        font = QtGui.QFont(label.font())
+        font.setBold(True)
+        font.setPointSize(12)
+        label.setFont(font)
+        metrics = QtGui.QFontMetrics(font)
+        max_width = max(220, min(460, self.width() - 40))
+        text_width = max(
+            (metrics.horizontalAdvance(line) for line in message.split("\n")),
+            default=0)
+        width = min(max(text_width + 58, 220), max_width)
+        wrapped = metrics.boundingRect(
+            QtCore.QRect(0, 0, width - 58, 10000),
+            QtCore.Qt.TextWordWrap, message)
+        height = min(max(wrapped.height() + 18, 44),
+                     max(44, self.height() - 96))
+        popup.setGeometry(0, 0, width, height)
+        self._position_notification(popup)
+        popup.show()
+        popup.raise_()
 
-        # Add padding for the notification - allow wider notifications that trail off
-        notification_width = min(max(text_width + 40, 200), 500)  # Increased max to 500px
-        notification_height = text_height + 30  # Single line height
-
-        # Position in top-right corner with margin from edges
-        margin = 20
-        x = max(margin, self.width() - notification_width - margin)
-        y = margin
-
-        self.active_notification.setGeometry(x, y, notification_width, notification_height)
-        self.active_notification.show()
-        self.active_notification.raise_()
-
-        # Auto-hide timer
-        QtCore.QTimer.singleShot(duration, self._hide_notification_popup)
+        # One tracked timer for the current popup (the old untracked
+        # singleShot could hide a newer popup early / leak).
+        if getattr(self, "_notification_timer", None) is None:
+            self._notification_timer = QtCore.QTimer(self)
+            self._notification_timer.setSingleShot(True)
+            self._notification_timer.timeout.connect(
+                self._hide_notification_popup)
+        self._notification_timer.start(duration)
 
     def _hide_notification_popup(self):
         """Hide the current notification and show next if queued"""
-        if self.active_notification:
-            self.active_notification.setParent(None)
+        timer = getattr(self, "_notification_timer", None)
+        if timer is not None:
+            timer.stop()
+        if getattr(self, "active_notification", None):
+            self.active_notification.hide()
+            self.active_notification.deleteLater()
             self.active_notification = None
-
-        # Show next notification if queued
-        if self.notification_queue:
-            message, notification_type, duration = self.notification_queue.pop(0)
+        if getattr(self, "notification_queue", None) and \
+                getattr(self, "notifications_enabled", True):
+            message, notification_type, duration = \
+                self.notification_queue.pop(0)
             self._show_notification_popup(message, notification_type, duration)
 
+    def dismiss_all_notifications(self):
+        """Clear popup, queue and system overlays immediately (used
+        when notifications are turned off and on window close, so
+        nothing is left sitting on top of the app or the desktop)."""
+        self.notification_queue = []
+        timer = getattr(self, "_notification_timer", None)
+        if timer is not None:
+            timer.stop()
+        if getattr(self, "active_notification", None):
+            self.active_notification.hide()
+            self.active_notification.deleteLater()
+            self.active_notification = None
+        for overlay in list(getattr(self, "_system_overlays", [])):
+            overlay.hide()
+            overlay.close()
+            overlay.deleteLater()
+        self._system_overlays = []
 
     def notify_folder_changes(self, folder_name, changes):
         """Handle folder change notifications"""
@@ -18286,6 +19272,7 @@ class GatorrentApp(QtWidgets.QWidget):
             'changes': changes
         }
         self.folder_changes_log.append(change_entry)
+        self._folder_changes_total = getattr(self, '_folder_changes_total', 0) + 1
 
         # Keep only last 100 entries
         if len(self.folder_changes_log) > 100:
@@ -18294,11 +19281,11 @@ class GatorrentApp(QtWidgets.QWidget):
         # Only show notifications if there are actual changes (not routine scans)
         change_count = len(changes)
         if change_count > 0:
-            self.show_notification(f"📁 {folder_name}: {change_count} file change(s)", "info", 4000)
-
-            # Show system overlay notification if enabled
-            if self.system_notifications_enabled:
-                self.show_system_notification(f"📁 {folder_name}", f"{change_count} file(s) changed")
+            # One surface only (in-app when active, overlay when
+            # not) — the old code fired both in the same corner.
+            self.notify_system_event(
+                "FOLDER_CHANGES", f"📁 {folder_name}",
+                f"{change_count} file(s) changed")
 
         # Update notifications indicator if there are new changes
         self.update_notifications_indicator()
@@ -18306,63 +19293,108 @@ class GatorrentApp(QtWidgets.QWidget):
         log_event(f"[FOLDER_CHANGES] {folder_name}: {change_count} changes detected")
 
     def show_system_notification(self, title, message, duration=4000):
-        """Show system-level overlay notification that appears on top of everything"""
-        if not self.system_notifications_enabled:
+        """System-level overlay on top of other windows.
+
+        Unobstructed: it never activates / steals keyboard focus,
+        multiple overlays stack downward instead of landing exactly
+        on top of each other, title and message wrap, each carries
+        a close button, and at most three show at once.
+        """
+        if not getattr(self, "notifications_enabled", True):
             return
+        if not getattr(self, "system_notifications_enabled", True):
+            return
+        if not hasattr(self, "_system_overlays"):
+            self._system_overlays = []
+        # Cap the stack: drop the oldest rather than covering the screen.
+        while len(self._system_overlays) >= 3:
+            self.fade_system_notification(self._system_overlays[0])
 
-        # Create overlay notification that appears on top
         overlay = QtWidgets.QFrame()
-        overlay.setWindowFlags(QtCore.Qt.WindowStaysOnTopHint | QtCore.Qt.FramelessWindowHint | QtCore.Qt.Tool)
+        overlay.setWindowFlags(
+            QtCore.Qt.WindowStaysOnTopHint | QtCore.Qt.FramelessWindowHint
+            | QtCore.Qt.Tool | QtCore.Qt.WindowDoesNotAcceptFocus)
         overlay.setAttribute(QtCore.Qt.WA_TranslucentBackground)
+        overlay.setAttribute(QtCore.Qt.WA_ShowWithoutActivating)
+        # macOS tool windows normally hide while the app is inactive;
+        # always-show lets the overlay display over other apps
+        # WITHOUT activating Gatorrent to do it.
+        if hasattr(QtCore.Qt, "WA_MacAlwaysShowToolWindow"):
+            overlay.setAttribute(QtCore.Qt.WA_MacAlwaysShowToolWindow)
+        overlay.setFocusPolicy(QtCore.Qt.NoFocus)
         overlay.setObjectName("SystemNotification")
+        overlay.setAccessibleName(f"Notification: {title}: {message}")
 
-        # Position in top-right corner of screen
-        screen = QtWidgets.QApplication.primaryScreen()
-        screen_geometry = screen.availableGeometry()
-
-        notification_width = 300
-        notification_height = 80
-        x = screen_geometry.width() - notification_width - 20
-        y = 20
-
-        overlay.setGeometry(x, y, notification_width, notification_height)
-
-        # Style the overlay
         theme_colors = self.get_system_notification_colors()
         overlay.setStyleSheet(f"""
             QFrame#SystemNotification {{
                 background-color: {theme_colors['bg']};
                 border: 2px solid {theme_colors['border']};
                 border-radius: 10px;
-                padding: 8px;
             }}
-            QLabel {{
-                color: {theme_colors['text']};
-                font-weight: bold;
-            }}
+            QLabel {{ color: {theme_colors['text']}; font-weight: bold; }}
+            QPushButton {{ color: {theme_colors['text']}; border: none;
+                           font-weight: bold; font-size: 14px; padding: 0 2px; }}
         """)
 
-        layout = QtWidgets.QVBoxLayout(overlay)
-
-        # Title label
-        title_label = QtWidgets.QLabel(title)
+        outer = QtWidgets.QHBoxLayout(overlay)
+        outer.setContentsMargins(10, 8, 6, 8)
+        outer.setSpacing(6)
+        text_box = QtWidgets.QVBoxLayout()
+        title_label = QtWidgets.QLabel(str(title))
         title_label.setStyleSheet("font-size: 14px; font-weight: bold;")
-        layout.addWidget(title_label)
-
-        # Message label
-        message_label = QtWidgets.QLabel(message)
+        title_label.setWordWrap(True)
+        title_label.setFocusPolicy(QtCore.Qt.NoFocus)
+        text_box.addWidget(title_label)
+        message_label = QtWidgets.QLabel(str(message))
         message_label.setStyleSheet("font-size: 12px;")
         message_label.setWordWrap(True)
-        layout.addWidget(message_label)
+        message_label.setFocusPolicy(QtCore.Qt.NoFocus)
+        text_box.addWidget(message_label)
+        outer.addLayout(text_box, 1)
+        close_btn = QtWidgets.QPushButton("\u00d7")
+        close_btn.setObjectName("SystemNotificationClose")
+        close_btn.setAccessibleName("Dismiss notification")
+        close_btn.setToolTip("Dismiss")
+        close_btn.setFocusPolicy(QtCore.Qt.NoFocus)
+        close_btn.setFixedSize(22, 22)
+        close_btn.clicked.connect(
+            lambda _checked=False, o=overlay: self.fade_system_notification(o))
+        outer.addWidget(close_btn, 0, QtCore.Qt.AlignTop)
 
-        # Show and fade animation
+        overlay.setFixedWidth(340)
+        overlay.adjustSize()
+        overlay.setFixedHeight(max(64, min(overlay.height(), 180)))
+        self._system_overlays.append(overlay)
+        self._restack_system_overlays()
         overlay.show()
-        overlay.raise_()
-        overlay.activateWindow()
+        # Deliberately no raise_() and no activateWindow(): raise()
+        # on a top-level window asks the window system to bring it
+        # forward and on macOS that activates the whole app, which
+        # forced Gatorrent in front of every other app on every
+        # notification (Gary, 2026-12-11). WindowStaysOnTopHint
+        # already orders the overlay above other windows, and
+        # WA_ShowWithoutActivating keeps keyboard focus where the
+        # user left it.
+        timer = QtCore.QTimer(overlay)
+        timer.setSingleShot(True)
+        timer.timeout.connect(
+            lambda o=overlay: self.fade_system_notification(o))
+        overlay._dismiss_timer = timer
+        timer.start(max(1500, min(int(duration or 4000), 10000)))
 
-        # Fade out after duration
-        fade_timer = QtCore.QTimer()
-        fade_timer.singleShot(duration, lambda: self.fade_system_notification(overlay))
+    def _restack_system_overlays(self):
+        """Stack overlays down the top-right of the available screen
+        area (honouring its x/y offset: menu bar, dock, 2nd monitor)."""
+        screen = QtWidgets.QApplication.primaryScreen()
+        if screen is None:
+            return
+        geo = screen.availableGeometry()
+        y = geo.y() + 16
+        for overlay in list(getattr(self, "_system_overlays", [])):
+            x = geo.x() + geo.width() - overlay.width() - 16
+            overlay.move(max(geo.x() + 8, x), y)
+            y += overlay.height() + 10
 
     def get_system_notification_colors(self):
         """Get colors for system notifications based on current theme"""
@@ -18388,14 +19420,31 @@ class GatorrentApp(QtWidgets.QWidget):
             }
 
     def fade_system_notification(self, overlay):
-        """Fade out and close system notification"""
-        if overlay:
-            overlay.close()
-            overlay.deleteLater()
+        """Close a system overlay and restack the rest."""
+        if not overlay:
+            return
+        try:
+            from PyQt5 import sip
+            if sip.isdeleted(overlay):
+                return
+        except Exception:
+            pass
+        timer = getattr(overlay, "_dismiss_timer", None)
+        if timer is not None:
+            timer.stop()
+        overlays = getattr(self, "_system_overlays", [])
+        if overlay in overlays:
+            overlays.remove(overlay)
+        overlay.hide()
+        overlay.close()
+        overlay.deleteLater()
+        self._restack_system_overlays()
 
     def update_notifications_indicator(self):
         """Update the notifications indicator button with unread count"""
-        unread_count = len(self.folder_changes_log)
+        unread_count = max(0, getattr(self, "_folder_changes_total",
+                                      len(self.folder_changes_log))
+                           - getattr(self, "_folder_changes_seen", 0))
         if unread_count > 0:
             self.notifications_indicator_btn.setText(f"📢 ({unread_count})")
             self.notifications_indicator_btn.setToolTip(f"File Change Notifications ({unread_count} changes)")
@@ -18404,10 +19453,31 @@ class GatorrentApp(QtWidgets.QWidget):
             self.notifications_indicator_btn.setToolTip("File Change Notifications")
 
     def show_notifications_window(self):
-        """Show the notifications window with file changes"""
+        """Show the notifications window with file changes.
+
+        Non-modal and single-instance: reading notifications must
+        not block the whole app behind a modal dialog."""
+        existing = getattr(self, "_notifications_dialog", None)
+        if existing is not None:
+            self._refresh_notifications_list()
+            chk = getattr(self, "_notifications_sys_chk", None)
+            if chk is not None:
+                chk.blockSignals(True)
+                chk.setChecked(self.system_notifications_enabled)
+                chk.blockSignals(False)
+            existing.show()
+            existing.raise_()
+            existing.activateWindow()
+            self._folder_changes_seen = getattr(self, '_folder_changes_total', len(self.folder_changes_log))
+            self.update_notifications_indicator()
+            return
         dialog = QtWidgets.QDialog(self)
+        dialog.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+        self._notifications_dialog = dialog
+        dialog.destroyed.connect(
+            lambda *_a: setattr(self, "_notifications_dialog", None))
         dialog.setWindowTitle("File Change Notifications")
-        dialog.setModal(True)
+        dialog.setModal(False)
         dialog.resize(600, 400)
 
         layout = QtWidgets.QVBoxLayout(dialog)
@@ -18432,6 +19502,8 @@ class GatorrentApp(QtWidgets.QWidget):
 
         # Notifications list
         notifications_list = QtWidgets.QTextEdit()
+        self._notifications_list = notifications_list
+        self._notifications_sys_chk = sys_notify_chk
         notifications_list.setReadOnly(True)
         notifications_list.setFont(QtGui.QFont("Courier", 10))
 
@@ -18467,10 +19539,29 @@ class GatorrentApp(QtWidgets.QWidget):
 
         layout.addLayout(buttons_layout)
 
-        # Clear the unread indicator after showing
+        # Opening the window marks entries read: the indicator
+        # counts only changes since then (it used to count the
+        # whole log forever, so it could never clear).
+        self._folder_changes_seen = getattr(self, '_folder_changes_total', len(self.folder_changes_log))
         self.update_notifications_indicator()
 
-        dialog.exec_()
+        dialog.show()
+        dialog.raise_()
+
+    def _refresh_notifications_list(self):
+        widget = getattr(self, "_notifications_list", None)
+        if widget is None:
+            return
+        if not self.folder_changes_log:
+            widget.setText("No file changes detected yet.")
+            return
+        content = ""
+        for entry in reversed(self.folder_changes_log):
+            content += f"[{entry['timestamp']}] {entry['folder']}\n"
+            for change in entry['changes']:
+                content += f"  {change}\n"
+            content += "\n"
+        widget.setText(content)
 
     def toggle_system_notifications(self, state):
         """Toggle system overlay notifications on/off"""
@@ -18480,14 +19571,23 @@ class GatorrentApp(QtWidgets.QWidget):
 
         status = "enabled" if self.system_notifications_enabled else "disabled"
         self.status(f"System notifications {status}", "green" if self.system_notifications_enabled else "red")
+        if not self.system_notifications_enabled:
+            for overlay in list(getattr(self, "_system_overlays", [])):
+                self.fade_system_notification(overlay)
 
-        # Show test notification
+        # Show test notification (only if the master switch is on)
         if self.system_notifications_enabled:
-            self.show_system_notification("📢 System Notifications", "Overlay notifications are now enabled")
+            if getattr(self, "notifications_enabled", True):
+                self.show_system_notification("📢 System Notifications", "Overlay notifications are now enabled")
+            else:
+                self.status("System overlay on, but notifications are "
+                            "off (bell / Settings) — nothing will show "
+                            "until they are turned on", "red")
 
     def clear_notifications(self, text_widget):
         """Clear all folder change notifications"""
         self.folder_changes_log = []
+        self._folder_changes_seen = 0
         text_widget.setText("All notifications cleared.")
         self.update_notifications_indicator()
         self.status("Cleared all file change notifications", "blue")
@@ -18502,8 +19602,10 @@ class GatorrentApp(QtWidgets.QWidget):
 
         self.status(f"Rescanned {rescanned} folder(s)", "green")
 
-        if rescanned > 0 and self.system_notifications_enabled:
-            self.show_system_notification("🔄 Folder Rescan", f"Rescanned {rescanned} monitored folder(s)")
+        if rescanned > 0:
+            self.notify_system_event(
+                "FOLDER_RESCAN", "🔄 Folder Rescan",
+                f"Rescanned {rescanned} monitored folder(s)")
 
     def update_selection_stats(self):
         """Update the selection statistics display"""
@@ -18540,23 +19642,22 @@ class GatorrentApp(QtWidgets.QWidget):
                     item.worker.running):
                     active_downloads += 1
 
-                # Try to get torrent file info if available
+                # Torrent file info comes from the libtorrent handle
+                # only (cached, O(1)). NEVER walk the stored path
+                # here: for most torrents that path is the shared
+                # base download directory (~/Downloads), so selecting
+                # a row recursively stat'ed the user's whole
+                # Downloads tree on the GUI thread -- 97,960 files
+                # on Gary's Mac (2026-12-18) -- freezing the whole
+                # download area on every click, and Select All did
+                # it once per selected item. It also reported the
+                # whole Downloads folder as this torrent's files.
                 try:
-                    download_path = item.download.get('path')
-                    if download_path and os.path.exists(download_path):
-                        # Count files in download directory
-                        path_files, path_size = self.count_files_in_path(download_path)
-                        total_files += path_files
-                        total_size_bytes += path_size
-                    elif hasattr(item, 'worker') and hasattr(item.worker, 'handle') and item.worker.handle:
-                        # Try to get info from torrent handle
-                        try:
-                            info = item.worker.handle.get_torrent_info()
-                            if info:
-                                total_files += info.num_files()
-                                total_size_bytes += info.total_size()
-                        except:
-                            pass
+                    file_info = item.get_torrent_file_info() \
+                        if hasattr(item, 'get_torrent_file_info') else None
+                    if file_info:
+                        total_files += file_info[0]
+                        total_size_bytes += file_info[1]
                 except Exception as e:
                     log_event(f"[DEBUG] Error getting torrent stats: {e}")
 
@@ -18588,7 +19689,13 @@ class GatorrentApp(QtWidgets.QWidget):
             self.selection_stats_label.setVisible(False)
 
     def count_files_in_path(self, path):
-        """Count files and calculate total size in a given path"""
+        """Count files and calculate total size in a given path.
+
+        Recursive os.walk + getsize per file: NEVER call this on the
+        GUI thread, and never on the shared base download directory
+        (see update_selection_stats / get_torrent_file_info -- that
+        froze the whole download area, 2026-12-18). Kept only as a
+        bounded utility for off-GUI callers."""
         file_count = 0
         total_size = 0
 
@@ -18597,7 +19704,11 @@ class GatorrentApp(QtWidgets.QWidget):
                 return 1, os.path.getsize(path)
             elif os.path.isdir(path):
                 for root, dirs, files in os.walk(path):
+                    dirs[:] = [d for d in dirs
+                               if not os.path.islink(os.path.join(root, d))]
                     for file in files:
+                        if file_count >= 100000:
+                            return file_count, total_size
                         try:
                             file_path = os.path.join(root, file)
                             file_count += 1
@@ -18646,60 +19757,82 @@ class GatorrentApp(QtWidgets.QWidget):
         )
 
     def notify_system_event(self, event_type, title, message, play_sound=False):
-        """Centralized system event notification with sound support"""
-        # Show in-app notification (corner popup)
-        self.show_notification(f"{title}: {message}", "info", 3000)
+        """Centralized system event notification with sound support.
 
-        # Show system overlay notification if enabled
-        if self.system_notifications_enabled:
-            self.show_system_notification(title, message)
-
-        # Play sound once if requested and notifications are enabled
-        # (Phase 5: this used to call play_notification_sound twice.)
-        if play_sound and self.notifications_enabled:
-            self.play_notification_sound(event_type)
-
-        # Log the event
+        Exactly one visual surface per event: the in-app popup while
+        Gatorrent is the active window, otherwise the system overlay
+        (when enabled). The old code fired both into the same corner
+        at once, so every event obstructed itself. Master switch
+        off means log-only; sound is its own sub-switch.
+        """
+        if getattr(self, "notifications_enabled", True):
+            window_active = self.isVisible() and not self.isMinimized() \
+                and self.isActiveWindow()
+            if window_active or not getattr(
+                    self, "system_notifications_enabled", True):
+                self.show_notification(f"{title}: {message}", "info", 3000)
+            else:
+                self.show_system_notification(title, message)
+            if play_sound and self.cfg.get("sound_notifications", True):
+                self.play_notification_sound(event_type)
         log_event(f"[{event_type}] {title}: {message}")
 
+    def apply_notification_settings(self):
+        """Apply cfg notification switches live and keep the bell,
+        Settings and the actual popups in agreement."""
+        self.notifications_enabled = self.cfg.get(
+            "notifications_default", True)
+        self.system_notifications_enabled = self.cfg.get(
+            "system_notifications", True)
+        if hasattr(self, "notify_btn"):
+            self.notify_btn.setChecked(self.notifications_enabled)
+            self.update_bell_visual()
+        if not self.notifications_enabled:
+            self.dismiss_all_notifications()
+        elif not self.system_notifications_enabled:
+            for overlay in list(getattr(self, "_system_overlays", [])):
+                self.fade_system_notification(overlay)
+
     def play_notification_sound(self, event_type):
-        """Play system notification sound based on event type"""
+        """Play the notification sound for an event type.
+
+        Same Glass/Tink system sounds as before (Gary: the current
+        sounds run nicely — no orphaned sound files wired in), but
+        the mapping now covers the event types callers actually
+        send with play_sound=True (…_ADDED, …_COMPLETE, …_FAILED),
+        which previously fell through silently, on every platform.
+        Gated by the master switch and the sound sub-switch.
+        """
+        if not getattr(self, "notifications_enabled", True):
+            return
+        if not self.cfg.get("sound_notifications", True):
+            return
+        event = str(event_type or "").upper()
+        now = time.time()
+        last = getattr(self, "_last_notification_sound", (0, ""))
+        if event == last[1] and now - last[0] < 2.0:
+            return  # coalesce same-event bursts into one sound process
+        self._last_notification_sound = (now, event)
+        if event == "DOWNLOAD_COMPLETE" or event.endswith("_COMPLETE"):
+            mac_sound, win_beep, linux_sound = (
+                "Glass", "MB_OK", "Front_Left.wav")
+        else:
+            # Checking / start / added / failed / partial: quieter Tink.
+            mac_sound, win_beep, linux_sound = (
+                "Tink", "MB_ICONINFORMATION", "Side_Left.wav")
         try:
-
-            if event_type == "DOWNLOAD_COMPLETE":
-                # Play system completion sound on macOS
-                if sys.platform == "darwin":
-                    subprocess.run(["afplay", "/System/Library/Sounds/Glass.aiff"],
-                                 check=False, capture_output=True)
-                elif sys.platform.startswith("win"):
-                    # Windows system sound
-                    import winsound
-                    winsound.MessageBeep(winsound.MB_OK)
-                else:
-                    # Linux - try to play a sound
-                    subprocess.run(["paplay", "/usr/share/sounds/alsa/Front_Left.wav"],
-                                 check=False, capture_output=True)
-            elif event_type == "CHECKING_COMPLETE":
-                # Quieter, less annoying sound for checking completion
-                if sys.platform == "darwin":
-                    subprocess.run(["afplay", "/System/Library/Sounds/Tink.aiff"],
-                                 check=False, capture_output=True)
-                elif sys.platform.startswith("win"):
-                    # Subtle Windows sound
-                    import winsound
-                    winsound.MessageBeep(winsound.MB_ICONINFORMATION)
-                else:
-                    # Linux - try to play a quieter sound
-                    subprocess.run(["paplay", "/usr/share/sounds/alsa/Side_Left.wav"],
-                                 check=False, capture_output=True)
-            elif event_type in ["DOWNLOAD_START", "TORRENT_ADDED"]:
-                # Subtle sound for start events
-                if sys.platform == "darwin":
-                    subprocess.run(["afplay", "/System/Library/Sounds/Tink.aiff"],
-                                 check=False, capture_output=True)
-
+            if sys.platform == "darwin":
+                subprocess.Popen(
+                    ["afplay", f"/System/Library/Sounds/{mac_sound}.aiff"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            elif sys.platform.startswith("win"):
+                import winsound
+                winsound.MessageBeep(getattr(winsound, win_beep))
+            else:
+                subprocess.Popen(
+                    ["paplay", f"/usr/share/sounds/alsa/{linux_sound}"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except Exception as e:
-            # Don't let sound errors break the app
             log_event(f"[ERROR] Sound notification failed: {e}")
 
     # ---------- Theme ----------
@@ -18815,26 +19948,326 @@ class GatorrentApp(QtWidgets.QWidget):
     # ---------- Helpers ----------
     def status(self,msg,color="blue"):
         self.status_label.setText(msg); self.status_label.setStyleSheet(f"color:{color};"); log_event(f"[STATUS] {msg}")
-    def show_tutorial(self): QMessageBox.information(self,"Welcome","• Use + Add Magnet to add torrents.\n• Pause/Resume/Stop inside each torrent item.\n• Use Trash Bin to manage removed torrents.\n• Logs rotate each session.\n• Change theme in Settings.\n")
-    def toggle_notifications(self):
-        self.notifications_enabled=self.notify_btn.isChecked()
-        self.update_bell_visual()
-        status_text = "Sound notifications " + ("enabled" if self.notifications_enabled else "disabled")
-        self.status(status_text, "green" if self.notifications_enabled else "red")
+    # ---------- In-app tutorial (Phase 1, Cloudworks-style) ----------
+    def open_tutorial(self):
+        """Open the written tutorial dialog (7 sections)."""
+        if not TUTORIAL_AVAILABLE:
+            QtWidgets.QMessageBox.information(self, "Tutorial", "The tutorial is not available in this build.")
+            return
+        _tutorial_open_dialog(self)
 
-        # Save sound notification setting
-        self.cfg["sound_notifications"] = self.notifications_enabled
+    def start_action_tour(self):
+        """Start the guided action tour (19 steps over the live UI)."""
+        if not TUTORIAL_AVAILABLE:
+            QtWidgets.QMessageBox.information(self, "Tutorial", "The guided tour is not available in this build.")
+            return
+        _tutorial_start_tour(self)
+
+    # ---------- Release updater (updater.py) ----------
+    # -- Background modal deferral -------------------------------------
+    # Completion/update/onboarding dialogs used to exec_() the moment
+    # background work finished, stealing keyboard focus from whatever
+    # app Gary was actually using. They now queue (bounded, keyed so
+    # repeats coalesce) and only open when Gatorrent is the active
+    # application and no other modal is up.
+    def _app_is_foreground(self):
+        try:
+            app = QtWidgets.QApplication.instance()
+            return bool(app is not None
+                        and app.applicationState()
+                        == QtCore.Qt.ApplicationActive
+                        and self.isVisible()
+                        and not self.isMinimized())
+        except Exception:
+            return True  # never wedge dialogs shut on a probe failure
+
+    def defer_modal(self, key, show_fn):
+        """Run show_fn now if foreground, else queue it (max 8)."""
+        queue_ = getattr(self, '_deferred_modals', None)
+        if queue_ is None:
+            queue_ = self._deferred_modals = {}
+            app = QtWidgets.QApplication.instance()
+            if app is not None:
+                try:
+                    app.applicationStateChanged.connect(
+                        lambda _state: self._flush_deferred_modals())
+                except Exception:
+                    pass
+        if self._app_is_foreground() \
+                and QtWidgets.QApplication.activeModalWidget() is None:
+            show_fn()
+            return True
+        if key not in queue_ and len(queue_) >= 8:
+            log_event(f"[MODAL] Deferred-modal queue full; dropping {key}")
+            return False
+        queue_[key] = show_fn
+        log_event(f"[MODAL] Deferring {key} until Gatorrent is foreground")
+        return False
+
+    def _flush_deferred_modals(self):
+        queue_ = getattr(self, '_deferred_modals', None)
+        if not queue_ or not self._app_is_foreground():
+            return
+        if QtWidgets.QApplication.activeModalWidget() is not None:
+            QtCore.QTimer.singleShot(1000, self._flush_deferred_modals)
+            return
+        key = next(iter(queue_))
+        show_fn = queue_.pop(key)
+        try:
+            show_fn()
+        finally:
+            if queue_:
+                QtCore.QTimer.singleShot(250, self._flush_deferred_modals)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QtCore.QEvent.ActivationChange,
+                            QtCore.QEvent.WindowStateChange):
+            QtCore.QTimer.singleShot(0, self._flush_deferred_modals)
+
+    def check_for_updates(self, manual=False):
+        """Boot/manual release check, off the GUI thread.
+
+        Boot: silent unless a newer release is found and settings say
+        to prompt (or auto-download).  Manual (Settings button) always
+        reports back.  Authorizations live in cfg["updater"] +
+        cfg["authorizations"] and are honoured by updater.py.
+        """
+        if not UPDATER_AVAILABLE:
+            if manual:
+                QtWidgets.QMessageBox.information(
+                    self, "Updates", "The updater is not available in "
+                    "this build.")
+            return
+        if getattr(self, "_update_check_running", False):
+            return
+        self._update_check_running = True
+
+        def _work():
+            try:
+                import copy as _copy
+                cfg_copy = _copy.deepcopy(self.cfg)
+                result = _updater.check_for_update(cfg_copy, manual=manual)
+                result["_updater_bookkeeping"] = cfg_copy.get("updater", {})
+            except Exception as e:  # never let the updater break boot
+                result = {"status": "error: %s" % e, "release": None,
+                          "_updater_bookkeeping": {},
+                          "action": "none",
+                          "current": _updater.current_version()}
+            self.update_check_ready.emit(result, manual)
+
+        threading.Thread(target=_work, daemon=True,
+                         name="gatorrent-update-check").start()
+
+    def _on_update_check(self, result, manual):
+        self._update_check_running = False
+        bookkeeping = result.pop("_updater_bookkeeping", None)
+        if isinstance(bookkeeping, dict):
+            current = self.cfg.setdefault("updater", {})
+            for key in ("last_check_at", "last_check_status",
+                        "last_seen_version", "feed_etag",
+                        "check_failures", "last_release"):
+                if key in bookkeeping:
+                    current[key] = bookkeeping[key]
+        try:
+            save_config(self.cfg)  # last-check bookkeeping
+        except Exception:
+            pass
+        status = result.get("status", "")
+        release = result.get("release")
+        log_event("[UPDATER] Check: %s (current %s)" % (
+            status, result.get("current", "?")))
+        if status != "update_available" or not release:
+            if manual:
+                if status == "up_to_date":
+                    msg = ("Gatorrent %s is the latest release."
+                           % result.get("current", ""))
+                elif status == "no_release":
+                    msg = ("No Gatorrent release has been published yet. "
+                           "You are on %s." % result.get("current", ""))
+                elif status == "disabled":
+                    msg = "Update checks are turned off in Settings."
+                else:
+                    msg = "Could not check for updates (%s)." % status
+                QtWidgets.QMessageBox.information(self, "Updates", msg)
+            return
+        action = result.get("action", "prompt")
+        if action == "silent":
+            log_event("[UPDATER] %s available; not prompting "
+                      "(recorded authorization)" % release["version"])
+            return
+        if action == "auto_download":
+            log_event("[UPDATER] %s available; downloading automatically "
+                      "(recorded authorization)" % release["version"])
+            self._download_update(release, auto=True)
+            return
+        self._show_update_panel(release, result.get("current", ""))
+
+    def _show_update_panel(self, release, current):
+        if getattr(self, "_update_panel_open", False):
+            return
+        # Never steal focus from another app, and never stack over
+        # another modal: defer until foreground + modal-free.
+        if not self._app_is_foreground() \
+                or QtWidgets.QApplication.activeModalWidget() is not None:
+            self.defer_modal(
+                "update-panel",
+                lambda: self._show_update_panel(release, current))
+            return
+        self._update_panel_open = True
+        try:
+            dlg, get_choice = _updater.build_update_panel(
+                self, release, current)
+            dlg.exec_()
+            choice, do_not_ask = get_choice()
+        finally:
+            self._update_panel_open = False
+        action = _updater.record_panel_choice(
+            self.cfg, choice, do_not_ask, release["version"])
         save_config(self.cfg)
+        log_event("[UPDATER] Panel: %s (do_not_ask_again=%s) for %s; "
+                  "authorization recorded in settings" % (
+                      choice, do_not_ask, release["version"]))
+        if action == "download":
+            self._download_update(release, auto=False)
+
+    def _download_update(self, release, auto=False):
+        if not release.get("asset_url"):
+            # No downloadable asset on the release: open its page.
+            log_event("[UPDATER] No asset for %s; opening release page"
+                      % release["version"])
+            QtGui.QDesktopServices.openUrl(
+                QtCore.QUrl(release.get("html_url")
+                            or _updater.RELEASES_PAGE))
+            return
+        dest = self.cfg.get("download_path") or DEFAULT_DOWNLOADS
+
+        def _work():
+            try:
+                path, sha = _updater.download_release(release, dest)
+                self.update_download_ready.emit(
+                    {"ok": True, "path": path, "sha256": sha,
+                     "release": release, "auto": auto})
+            except Exception as e:
+                self.update_download_ready.emit(
+                    {"ok": False, "error": str(e),
+                     "release": release, "auto": auto})
+
+        threading.Thread(target=_work, daemon=True,
+                         name="gatorrent-update-download").start()
+
+    def _on_update_downloaded(self, result):
+        release = result.get("release") or {}
+        if result.get("ok"):
+            _up = _updater.updater_settings(self.cfg)
+            _up["last_download"] = {
+                "version": release.get("version", ""),
+                "file": result["path"],
+                "sha256": result.get("sha256", ""),
+                "at": _updater._now(),
+            }
+            save_config(self.cfg)
+            log_event("[UPDATER] Downloaded %s to %s (sha256 verified "
+                      "where provided; not installed or run)" % (
+                          release.get("version", ""), result["path"]))
+            self.defer_modal("update-downloaded", lambda:
+                QtWidgets.QMessageBox.information(
+                self, "Update Downloaded",
+                "Gatorrent %s was downloaded to:\n%s\n\n"
+                "It has not been installed or run. Quit Gatorrent and "
+                "open the downloaded file when you are ready to update."
+                % (release.get("version", ""), result["path"])))
+        else:
+            log_event("[UPDATER] Download failed: %s" % result.get("error"))
+            if not result.get("auto"):
+                QtWidgets.QMessageBox.warning(
+                    self, "Update Download Failed",
+                    "The update could not be downloaded:\n%s\n\n"
+                    "Nothing was changed. You can also get it from:\n%s"
+                    % (result.get("error", ""),
+                       release.get("html_url") or _updater.RELEASES_PAGE))
+
+    def maybe_show_first_run_onboarding(self):
+        """First-run onboarding (Phase 1): coach mark on ➕ Add Torrent.
+
+        Only for brand-new users (first_run True). Existing users
+        (first_run False) already saw the old box — don't force the
+        coach mark on them; the Tutorial / ▶ buttons are always there.
+        No auto-download: bandwidth is the user's, the choice is theirs.
+        """
+        if not TUTORIAL_AVAILABLE:
+            return
+        if not self.cfg.get("first_run", True):
+            return
+        if self.cfg.get("coach_mark_done", False):
+            self.cfg["first_run"] = False
+            save_config(self.cfg)
+            return
+        # Don't pop the coach mark over a modal, or steal focus
+        # while Gatorrent is in the background: defer.
+        if not self._app_is_foreground() \
+                or QtWidgets.QApplication.activeModalWidget() is not None:
+            self.defer_modal("onboarding",
+                             self.maybe_show_first_run_onboarding)
+            return
+        mark = _tutorial_show_coach_mark(
+            self, on_dismiss=self._on_coach_mark_done)
+        if mark is None:
+            QtCore.QTimer.singleShot(1000, self.maybe_show_first_run_onboarding)
+
+    def _on_coach_mark_done(self):
+        """Coach mark dismissed (Got it, or the user used ➕ Add)."""
+        self.cfg["coach_mark_done"] = True
+        self.cfg["first_run"] = False
+        save_config(self.cfg)
+    def toggle_notifications(self):
+        """Bell = master notification switch. It used to save into
+        sound_notifications while startup read notifications_default,
+        so the bell reverted on restart and Settings disagreed."""
+        self.notifications_enabled = self.notify_btn.isChecked()
+        self.cfg["notifications_default"] = self.notifications_enabled
+        save_config(self.cfg)
+        self.update_bell_visual()
+        if not self.notifications_enabled:
+            self.dismiss_all_notifications()
+        status_text = "Notifications " + (
+            "enabled" if self.notifications_enabled else "disabled")
+        self.status(status_text,
+                    "green" if self.notifications_enabled else "red")
 
     def add_item_widget(self, download):
         """Add a DownloadItem widget to the UI for the given download config."""
         item = DownloadItem(self, download)
         item.clicked.connect(lambda obj: setattr(self, 'selected_item', obj))
+        # Wheel over the item and every child widget (title, progress
+        # bar, buttons, seeding checkbox, ...) scrolls the downloads
+        # list. The application-level filter installed in __init__ is
+        # the primary route (it also covers children added later);
+        # these per-widget installs are the fallback for contexts
+        # where the app-level filter is not in place.
+        item.installEventFilter(self)
+        for child in item.findChildren(QtWidgets.QWidget):
+            child.installEventFilter(self)
         self.list_area.addWidget(item)
         return item
 
     def update_queue_counter(self):
         """Update the queue counter display."""
+        try:
+            empty = not self.cfg.get("downloads", [])
+            lbl = getattr(self, "_empty_downloads_lbl", None)
+            if empty and lbl is None:
+                lbl = QtWidgets.QLabel(
+                    "No downloads yet. Use Add to add a magnet link, "
+                    ".torrent file, or media URL.")
+                lbl.setWordWrap(True)
+                lbl.setStyleSheet("color:#888; padding:16px;")
+                self._empty_downloads_lbl = lbl
+                self.list_area.addWidget(lbl)
+            elif lbl is not None:
+                lbl.setVisible(empty)
+        except Exception:
+            pass
         active = len(active_workers)
         total = len(self.cfg.get("downloads", []))
         color = "white" if total < MAX_TOTAL else "red"
@@ -18860,6 +20293,8 @@ class GatorrentApp(QtWidgets.QWidget):
 
     def on_torrent_selection_changed(self):
         """Called when torrent selection changes to update UI"""
+        if getattr(self, '_bulk_select', False):
+            return
         selected_count = len(self.get_selected_torrents())
         total_count = len(self.get_all_torrent_items())
 
@@ -18888,11 +20323,19 @@ class GatorrentApp(QtWidgets.QWidget):
         # If all are selected, deselect all. Otherwise, select all.
         select_all = selected_count != len(items)
 
-        for item in items:
-            if hasattr(item, 'set_selected'):
-                item.set_selected(select_all)
-            elif hasattr(item, 'selection_chk'):
-                item.selection_chk.setChecked(select_all)
+        # Bulk: each setChecked fired on_torrent_selection_changed ->
+        # update_selection_stats -> os.walk per selected item, i.e.
+        # O(N^2) tree walks. Block per-item handling, update once.
+        self._bulk_select = True
+        try:
+            for item in items:
+                if hasattr(item, 'set_selected'):
+                    item.set_selected(select_all)
+                elif hasattr(item, 'selection_chk'):
+                    item.selection_chk.setChecked(select_all)
+        finally:
+            self._bulk_select = False
+        self.on_torrent_selection_changed()
 
         action = "Selected" if select_all else "Deselected"
         self.status(f"{action} all torrents ({len(items)} items)", "blue")
@@ -19097,7 +20540,12 @@ class GatorrentApp(QtWidgets.QWidget):
     def add_favorite_to_downloads(self, list_widget, favorites, dialog):
         """Add selected favorite back to downloads"""
         current_row = list_widget.currentRow()
-        if 0 <= current_row < len(favorites):
+        if not (0 <= current_row < len(favorites)):
+            QtWidgets.QMessageBox.information(
+                dialog, "No Favorite Selected",
+                "Select a favorite first.")
+            return
+        if True:
             favorite = favorites[current_row]
 
             # Handle different favorite formats
@@ -19126,6 +20574,11 @@ class GatorrentApp(QtWidgets.QWidget):
     def remove_favorite(self, list_widget, favorites):
         """Remove selected favorite"""
         current_row = list_widget.currentRow()
+        if not (0 <= current_row < len(favorites)):
+            QtWidgets.QMessageBox.information(
+                list_widget, "No Favorite Selected",
+                "Select a favorite first.")
+            return
         if 0 <= current_row < len(favorites):
             favorite = favorites[current_row]
 
@@ -19155,6 +20608,11 @@ class GatorrentApp(QtWidgets.QWidget):
     def open_favorite_folder(self, list_widget, favorites):
         """Open folder for selected favorite"""
         current_row = list_widget.currentRow()
+        if not (0 <= current_row < len(favorites)):
+            QtWidgets.QMessageBox.information(
+                list_widget, "No Favorite Selected",
+                "Select a favorite first.")
+            return
         if 0 <= current_row < len(favorites):
             favorite = favorites[current_row]
 
@@ -19331,26 +20789,31 @@ class DownloadItem(QtWidgets.QFrame):
         # Buttons row
         btns = QtWidgets.QHBoxLayout()
         self.pause_btn = QtWidgets.QPushButton("⏸ Pause")
+        self.pause_btn.setObjectName("PauseButton")
         self.pause_btn.setToolTip("Pause download")
         self.pause_btn.clicked.connect(self.pause)
         btns.addWidget(self.pause_btn)
 
         self.resume_btn = QtWidgets.QPushButton("⏵ Resume")
+        self.resume_btn.setObjectName("ResumeButton")
         self.resume_btn.setToolTip("Resume download")
         self.resume_btn.clicked.connect(self.resume)
         btns.addWidget(self.resume_btn)
 
         self.stop_btn = QtWidgets.QPushButton("⏹ Stop")
+        self.stop_btn.setObjectName("StopButton")
         self.stop_btn.setToolTip("Stop download")
         self.stop_btn.clicked.connect(self.stop)
         btns.addWidget(self.stop_btn)
 
         self.verify_btn = QtWidgets.QPushButton("✓ Verify")
+        self.verify_btn.setObjectName("VerifyButton")
         self.verify_btn.setToolTip("Verify file integrity and re-download corrupted pieces")
         self.verify_btn.clicked.connect(self.verify_torrent)
         btns.addWidget(self.verify_btn)
 
         self.play_btn = QtWidgets.QPushButton("▶ Play")
+        self.play_btn.setObjectName("PlayButton")
         self.play_btn.setToolTip("Play downloaded files")
         self.play_btn.clicked.connect(self.show_files_menu)
         btns.addWidget(self.play_btn)
@@ -19378,6 +20841,13 @@ class DownloadItem(QtWidgets.QFrame):
 
         layout.addLayout(btns)
 
+        # Terminal state: completed/failed media must not re-run on
+        # every launch (duplicate extraction/conversion/rewards).
+        if download.get("terminal_state") in ("completed", "failed"):
+            self.progress.setValue(100 if download.get("terminal_state") == "completed" else 0)
+            self.progress.setFormat("Completed" if download.get("terminal_state") == "completed" else "Failed")
+            self.stats_lbl.setText("Completed in a previous session - click Resume to run again" if download.get("terminal_state") == "completed" else "Failed in a previous session - click Resume to retry")
+            return
         # Check if download was previously stopped - IMPORTANT: Must be checked BEFORE worker creation
         if download.get("stopped", False):
             self.progress.setValue(0)
@@ -19439,7 +20909,7 @@ class DownloadItem(QtWidgets.QFrame):
                 log_event(f"[FORMAT] WAV format selected in dropdown")
             else:
                 # Use global WAV setting
-                download_with_wav["convert_to_wav"] = self.app.cfg.get("convert_to_wav", False)
+                download_with_wav.setdefault("convert_to_wav", self.app.cfg.get("convert_to_wav", False))
                 if download_with_wav["convert_to_wav"]:
                     log_event(f"[FORMAT] Global WAV conversion enabled")
 
@@ -19615,7 +21085,17 @@ class DownloadItem(QtWidgets.QFrame):
 
             # Walk through all files in the folder
             for root, dirs, files in os.walk(folder_path):
+                dirs[:] = [d for d in dirs
+                           if not os.path.islink(os.path.join(root, d))]
+                if len(current_contents) >= 10000:
+                    break
                 for file in files:
+                    # Hard cap inside the directory too: the outer
+                    # check alone let one huge directory stat every
+                    # file in it on the GUI thread (this runs from
+                    # DownloadItem.__init__ at startup).
+                    if len(current_contents) >= 10000:
+                        break
                     full_path = os.path.join(root, file)
                     try:
                         stat = os.stat(full_path)
@@ -19937,80 +21417,63 @@ class DownloadItem(QtWidgets.QFrame):
             self.egging_status_lbl.setVisible(False)
 
     def get_torrent_file_info(self):
-        """Get file count and total size from torrent info.
+        """(file_count, total_size) from libtorrent metadata, or None.
 
-        Loader-lockup fix: cached. handle.torrent_file() returns the
-        torrent's metadata, which is FIXED for the life of the torrent,
-        so the old code re-derived it once a second per widget forever.
-        The cached value is kept for the widget's lifetime; the
-        directory-scan fallback (files can still arrive) is re-checked at
-        most every 30 s.
+        Handle metadata ONLY, cached for the widget's lifetime
+        (_torrent_file_info_cache / _torrent_file_info_from_handle):
+        torrent_file() metadata is fixed once it arrives, so this is
+        O(1) on the GUI thread and safe to call from on_progress
+        (1/s) and from selection changes.
+
+        There is deliberately NO directory-scan fallback. The old
+        fallback walked download['path'] -- which for most torrents
+        is the shared base download directory (~/Downloads), not a
+        per-torrent folder -- recursively stat'ing up to 100,000
+        files on the GUI thread, re-scanning every 30 s per torrent
+        while metadata was still downloading, and reporting the
+        whole Downloads tree as this torrent's contents (Gary's Mac,
+        2026-12-18: one Ubuntu ISO row read "97,960 files |
+        67.59 GB" and the whole download area was unresponsive --
+        every progress tick, row click and Select All queued behind
+        whole-Downloads walks). Before metadata arrives the honest
+        answer is None: the stats line simply omits files/size
+        until libtorrent knows them.
         """
         if self.is_folder:
             return None
-        now = time.time()
         cached = getattr(self, '_torrent_file_info_cache', None)
-        cache_time = getattr(self, '_torrent_file_info_cache_time', 0.0)
-        # A handle-derived result is permanent metadata: keep it forever.
-        # A directory-scan result is re-checked at most every 30 s.
-        if cached is not None:
-            if getattr(self, '_torrent_file_info_from_handle', False):
-                return cached
-            if now - cache_time < 30.0:
-                return cached
-
+        if cached is not None and getattr(
+                self, '_torrent_file_info_from_handle', False):
+            return cached
+        handle = getattr(getattr(self, 'worker', None), 'handle', None)
+        if not handle:
+            return None
+        info = None
         try:
-            # Try to get info from torrent handle first
-            if hasattr(self, 'worker') and hasattr(self.worker, 'handle') and self.worker.handle:
-                try:
-                    # Use modern method instead of deprecated get_torrent_info
-                    info = self.worker.handle.torrent_file()
-                    if info:
-                        result = (info.num_files(), info.total_size())
-                        self._torrent_file_info_cache = result
-                        self._torrent_file_info_cache_time = now
-                        self._torrent_file_info_from_handle = True
-                        return result
-                except:
-                    try:
-                        # Fallback to deprecated method if needed
-                        info = self.worker.handle.get_torrent_info()
-                        if info:
-                            result = (info.num_files(), info.total_size())
-                            self._torrent_file_info_cache = result
-                            self._torrent_file_info_cache_time = now
-                            self._torrent_file_info_from_handle = True
-                            return result
-                    except Exception as e:
-                        log_event(f"[WARN] Both torrent info methods failed: {e}")
-
-            # Fallback: scan download directory if it exists
-            download_path = self.download.get('path')
-            if download_path and os.path.exists(download_path):
-                result = self.app.count_files_in_path(download_path)
-                if result is not None:
-                    self._torrent_file_info_cache = result
-                    self._torrent_file_info_cache_time = now
-                    self._torrent_file_info_from_handle = False
-                    return result
-
-            # If no specific path, try default download location with torrent name
-            base_path = self.app.cfg.get("download_path", DEFAULT_DOWNLOADS)
-            torrent_name = self.download.get("name", "")
-            if torrent_name and torrent_name not in ["Magnet Link", "URL Download", "Unnamed"]:
-                torrent_folder = os.path.join(base_path, torrent_name)
-                if os.path.exists(torrent_folder):
-                    result = self.app.count_files_in_path(torrent_folder)
-                    if result is not None:
-                        self._torrent_file_info_cache = result
-                        self._torrent_file_info_cache_time = now
-                        self._torrent_file_info_from_handle = False
-                        return result
-
-        except Exception as e:
-            log_event(f"[DEBUG] Error getting torrent file info: {e}")
-
-        return None
+            info = handle.torrent_file()
+        except Exception:
+            try:
+                info = handle.get_torrent_info()
+            except Exception as e:
+                # Once per widget, not once per progress tick: a
+                # log line + flush per second is its own GUI tax.
+                if not getattr(self, '_torrent_file_info_error_logged',
+                               False):
+                    self._torrent_file_info_error_logged = True
+                    log_event(f"[WARN] Torrent info unavailable: {e}")
+                return None
+        if not info:
+            return None  # metadata still downloading
+        try:
+            result = (int(info.num_files()), int(info.total_size()))
+        except Exception:
+            return None
+        if result[0] <= 0:
+            return None
+        self._torrent_file_info_cache = result
+        self._torrent_file_info_cache_time = time.time()
+        self._torrent_file_info_from_handle = True
+        return result
 
     def update_initial_stats(self):
         """Update initial stats display with file info when available"""
@@ -20084,6 +21547,12 @@ class DownloadItem(QtWidgets.QFrame):
         elif state == "error":
             self.progress.setFormat(f"{platform.title()} Download Failed")
             self.stats_lbl.setText(f"❌ Download failed - check logs for details")
+        elif state:
+            # Free-text worker states (extracting/checking/per-item/
+            # completion messages) display verbatim instead of
+            # leaving the row looking frozen.
+            self.progress.setFormat(f"{pct:.1f}% | {state}")
+            self.stats_lbl.setText(f"{emoji} {state}")
 
         # Update egging status if available (estimate speed from progress)
         if pct > 0 and hasattr(self, 'last_progress_time'):
@@ -20182,6 +21651,11 @@ class DownloadItem(QtWidgets.QFrame):
 
     def on_media_finished(self, _w):
         """Handle media download completion with appropriate notifications and smart error reporting"""
+        # Idempotent per worker: a duplicate finished signal must not
+        # re-notify, re-dialog, or promote a second queued worker.
+        if getattr(self, '_media_finished_for', None) is _w:
+            return
+        self._media_finished_for = _w
         media_name = self.download.get("name", "Unnamed")
         platform = self.get_platform_name(self.download.get("type", "youtube"))
 
@@ -20195,6 +21669,9 @@ class DownloadItem(QtWidgets.QFrame):
         successful_count = len(getattr(self.worker, 'successful_items', []))
         failed_count = len(getattr(self.worker, 'failed_items', []))
         total_expected = self.download.get("entries", 1) if self.download.get("type", "").endswith("_playlist") else 1
+        self.download["terminal_state"] = "completed" if successful_count > 0 else "failed"
+        self.download["terminal_at"] = time.time()
+        save_config(self.app.cfg)
 
         # Update progress bar and status to show completion
         self.progress.setValue(100)
@@ -20231,9 +21708,13 @@ class DownloadItem(QtWidgets.QFrame):
             self.progress.setFormat(f"Status: Completed ({successful_count}/{total_expected})")
             self.stats_lbl.setText(f"{emoji} ⚠️ Partial: {successful_count}/{total_expected} items completed, {failed_count} failed")
 
-            # Show missing files dialog only if not dismissed
+            # Show missing files dialog only if not dismissed, and
+            # never steal focus while Gatorrent is in the background.
             if download_id not in dismissed_list:
-                self._show_missing_files_dialog(successful_count, failed_count, total_expected)
+                self.app.defer_modal(
+                    f"missing-files-{download_id}",
+                    lambda: self._show_missing_files_dialog(
+                        successful_count, failed_count, total_expected))
             else:
                 log_event(f"[RETRY] Skipping retry dialog - previously dismissed")
                 self.stats_lbl.setText(f"{emoji} 🔇 Partial: {successful_count}/{total_expected} completed, retries dismissed")
@@ -20254,9 +21735,13 @@ class DownloadItem(QtWidgets.QFrame):
             self.progress.setFormat("Status: Failed")
             self.stats_lbl.setText(f"{emoji} ❌ Failed: No items could be downloaded")
 
-            # Show failure dialog only if not dismissed
+            # Show failure dialog only if not dismissed, deferred
+            # while Gatorrent is in the background.
             if download_id not in dismissed_list:
-                self._show_complete_failure_dialog(total_expected)
+                self.app.defer_modal(
+                    f"complete-failure-{download_id}",
+                    lambda: self._show_complete_failure_dialog(
+                        total_expected))
             else:
                 log_event(f"[RETRY] Skipping retry dialog - previously dismissed")
                 self.stats_lbl.setText(f"{emoji} 🔇 Failed: No downloads, retries dismissed")
@@ -20456,7 +21941,8 @@ class DownloadItem(QtWidgets.QFrame):
 
         # Add this download to dismissed list if not already there
         if download_id not in self.app.cfg['dismissed_retries']:
-            self.app.cfg['dismissed_retries'].append(download_id)
+            bounded_append(self.app.cfg['dismissed_retries'],
+                           download_id, 500)
             save_config(self.app.cfg)
             log_event(f"[RETRY] Dismissed retry prompts for download: {self.download.get('name', 'Unknown')}")
 
@@ -20621,6 +22107,9 @@ class DownloadItem(QtWidgets.QFrame):
         )
 
     def on_finished(self, _w):
+        if getattr(self, '_torrent_finished_for', None) is _w:
+            return
+        self._torrent_finished_for = _w
         torrent_name = self.download.get("name", "Unnamed")
 
         # Update the actual download path based on where libtorrent saved files
@@ -20782,19 +22271,30 @@ class DownloadItem(QtWidgets.QFrame):
             log_event(f"[RESUME] Attempting to resume: {torrent_name}")
 
             # Clear stopped state when resuming
-            if self.download.get("stopped", False):
+            if self.download.get("stopped", False) or self.download.get("terminal_state"):
                 self.download["stopped"] = False
+                self.download.pop("terminal_state", None)
                 save_config(self.app.cfg)
-                log_event(f"[RESUME] Cleared stopped state for: {torrent_name}")
+                log_event(f"[RESUME] Cleared stopped/terminal state for: {torrent_name}")
 
             # Reset UI to show resuming state
             self.progress.setFormat("Status: Starting...")
             self.stats_lbl.setText("🔄 Initializing resume...")
 
+            # A paused media worker resumes in place; recreating it
+            # re-extracts from scratch and loses the transfer.
+            existing = getattr(self, 'worker', None)
+            if (self.is_media and existing is not None
+                    and getattr(existing, 'paused', False)
+                    and existing.isRunning()):
+                existing.resume()
+                self.progress.setFormat("Status: Downloading")
+                self.stats_lbl.setText("▶ Resumed")
+                return
+
             # Force cleanup of any existing worker first
             self._force_cleanup_worker()
 
-            # Always recreate worker for resume to ensure clean start
             if self.is_media:
                 log_event(f"[RESUME] Creating new MediaWorker for: {torrent_name}")
                 self._create_fresh_media_worker()
@@ -20824,7 +22324,7 @@ class DownloadItem(QtWidgets.QFrame):
             # Create new MediaWorker
             save_path = self.download.get("path", self.app.cfg.get("download_path", DEFAULT_DOWNLOADS))
             download_with_wav = self.download.copy()
-            download_with_wav["convert_to_wav"] = self.app.cfg.get("convert_to_wav", False)
+            download_with_wav.setdefault("convert_to_wav", self.app.cfg.get("convert_to_wav", False))
 
             self.worker = MediaWorker(download_with_wav, save_path)
             self.worker.progress_update.connect(self.on_youtube_progress)
@@ -20927,7 +22427,7 @@ class DownloadItem(QtWidgets.QFrame):
 
             # Create download config with WAV setting
             download_config = self.download.copy()
-            download_config["convert_to_wav"] = self.app.cfg.get("convert_to_wav", False)
+            download_config.setdefault("convert_to_wav", self.app.cfg.get("convert_to_wav", False))
 
             # Create new MediaWorker
             self.worker = MediaWorker(download_config, save_path)
@@ -20960,16 +22460,20 @@ class DownloadItem(QtWidgets.QFrame):
             self.progress.setFormat("Status: Checking...")
             self.stats_lbl.setText("🔎 Verifying files with torrent recheck...")
 
-            # Create new TorrentWorker with force_recheck flag set to True for resume
+            # Perf: force_recheck=False on resume. No resume data is
+            # stored, so libtorrent already hash-checks the existing
+            # files once when the torrent is added; force_recheck=True
+            # then hashed the whole torrent a SECOND time. The user
+            # Verify action keeps force_recheck=True (explicit ask).
             self.worker = TorrentWorker(
                 magnet,
                 save_path,
                 self.seed_chk.isChecked() if hasattr(self, 'seed_chk') else False,
                 speed_manager=getattr(self.app, 'speed_manager', None),
-                force_recheck=True  # This will trigger checking phase in run() method
+                force_recheck=False
             )
 
-            log_event("[RESUME] TorrentWorker created with force_recheck=True")
+            log_event("[RESUME] TorrentWorker created (add-time checking only, no double re-hash)")
 
             # Connect signals
             self.worker.progress_update.connect(self.on_progress)
@@ -21154,10 +22658,25 @@ class DownloadItem(QtWidgets.QFrame):
                            ".mp3", ".wav", ".flac", ".aac", ".ogg", ".m4a", ".wma")
 
         found_files = []
+        visited = 0
 
         try:
             # Recursively walk through all subdirectories
             for root, dirs, files in os.walk(folder):
+                # Bounded scan: no symlink chasing, depth and count
+                # caps so a hostile/huge tree cannot hang the GUI.
+                # The visited cap matters when few files are media:
+                # the found cap alone walked the entire tree (e.g.
+                # all of ~/Downloads) on the GUI thread.
+                visited += len(files)
+                if visited > 25000:
+                    break
+                dirs[:] = [d for d in dirs
+                           if not os.path.islink(os.path.join(root, d))]
+                if root[len(folder):].count(os.sep) >= 12:
+                    dirs[:] = []
+                if len(found_files) >= 10000:
+                    break
                 # Sort directories for consistent ordering (e.g., Season 1, Season 2)
                 dirs.sort(key=lambda d: d.lower())
 
@@ -21351,18 +22870,38 @@ class DownloadItem(QtWidgets.QFrame):
 
         # Sort files alphabetically for consistent navigation
         found_files.sort(key=lambda x: x[0].lower())
-
-        # Log all found files for debugging
+        # Bounded playlist + bounded logging: a huge folder must not
+        # build an unbounded player list or flood the session log.
+        if len(found_files) > 10000:
+            log_event(f"[VIDEO] Capping player list at 10000 of "
+                      f"{len(found_files)} files")
+            del found_files[10000:]
         log_event(f"[VIDEO] Found {len(found_files)} media files for '{torrent_name}':")
-        for display_name, file_path in found_files:
+        for display_name, file_path in found_files[:20]:
             log_event(f"[VIDEO]   - {display_name}: {file_path}")
+        if len(found_files) > 20:
+            log_event(f"[VIDEO]   ... and {len(found_files) - 20} more")
 
-        # Open video player window
+        # Open video player window. Singleton: one player at a
+        # time -- opening a second used to stack another VLC
+        # instance, ad timers, and subsystem set per click.
         try:
+            _existing = getattr(self.app, '_player_window', None)
+            if _existing is not None:
+                try:
+                    _existing.close()
+                except Exception:
+                    pass
+                self.app._player_window = None
             player_window = VideoPlayerWindow(self.app, found_files, self)
+            self.app._player_window = player_window
+            player_window.destroyed.connect(
+                lambda *_a: setattr(self.app, '_player_window', None)
+                if getattr(self.app, '_player_window', None)
+                is player_window else None)
 
             # Check if VLC initialized properly before showing
-            if hasattr(player_window, 'vlc_player') and player_window.vlc_player:
+            if (hasattr(player_window, 'vlc_player') and player_window.vlc_player) or getattr(player_window, 'use_native_player', False):
                 player_window.show()  # Show as non-modal window
                 player_window.raise_()  # Bring to front
                 player_window.activateWindow()  # Activate the window
@@ -21615,27 +23154,27 @@ class DownloadItem(QtWidgets.QFrame):
         # Show dialog and process result
         if dialog.exec_() == QtWidgets.QDialog.Accepted:
             new_name = name_input.text().strip()
+            if new_name in (".", "..") or "/" in new_name or "\\" in new_name or "\x00" in new_name:
+                QMessageBox.warning(self, "Rename", "Name must be a single folder name, without path separators.")
+                return
             if new_name and new_name != current_name:
                 old_name = current_name
                 old_path = self.download.get("path")
-
-                # Update torrent name
-                self.download["name"] = new_name
-
-                # Update download path to use new name as folder
                 new_folder_path = os.path.join(base_path, new_name)
-                self.download["path"] = new_folder_path
-
-                # If there's an existing folder with the old name, try to rename it
-                if old_path and os.path.exists(old_path) and os.path.isdir(old_path):
+                if os.path.realpath(os.path.dirname(new_folder_path)) != os.path.realpath(base_path):
+                    QMessageBox.warning(self, "Rename", "New folder would escape the download folder.")
+                    return
+                if old_path and os.path.exists(old_path) and os.path.isdir(old_path) and os.path.realpath(old_path) != os.path.realpath(new_folder_path):
+                    if os.path.exists(new_folder_path):
+                        QMessageBox.warning(self, "Rename", "A folder with that name already exists.")
+                        return
                     try:
-                        if old_path != new_folder_path:
-                            os.rename(old_path, new_folder_path)
-                            log_event(f"[RENAME] Folder renamed: {old_path} -> {new_folder_path}")
+                        os.rename(old_path, new_folder_path)
                     except Exception as e:
-                        log_event(f"[WARNING] Could not rename folder {old_path}: {e}")
-                        # Still proceed with the torrent rename even if folder rename fails
-
+                        QMessageBox.warning(self, "Rename", f"Could not rename folder: {e}")
+                        return
+                self.download["name"] = new_name
+                self.download["path"] = new_folder_path
                 save_config(self.app.cfg)
 
                 # Update the title label with new meaningful format
@@ -21670,8 +23209,17 @@ class DownloadItem(QtWidgets.QFrame):
                 log_event(f"[SAFETY] Refusing to clean unsafe directory: {base_download_path}")
                 return
 
-            # Only look for a specific torrent folder within the download path
-            potential_torrent_folder = os.path.join(base_download_path, torrent_name)
+            if "/" in torrent_name or "\\" in torrent_name or torrent_name in (".", ".."):
+                log_event("[SAFETY] Refusing cleanup for path-like torrent name")
+                return
+            # Only a direct child of the download path may be removed;
+            # a crafted magnet name must never escape it.
+            base_real = os.path.realpath(base_download_path)
+            potential_torrent_folder = os.path.realpath(
+                os.path.join(base_real, torrent_name))
+            if os.path.dirname(potential_torrent_folder) != base_real:
+                log_event("[SAFETY] Refusing cleanup outside download path")
+                return
 
             # SAFETY: Only delete if it's clearly a torrent folder and exists
             if (os.path.exists(potential_torrent_folder) and
@@ -21751,7 +23299,8 @@ class DownloadItem(QtWidgets.QFrame):
             # Add to favorites
             if "favorites" not in self.app.cfg:
                 self.app.cfg["favorites"] = []
-            self.app.cfg["favorites"].append(self.download.copy())
+            bounded_append(self.app.cfg["favorites"],
+                           self.download.copy(), 500)
             self.app.status(f"Added to favorites: {self.download.get('name', 'Unnamed')}", "green")
             log_event(f"[FAVORITES] Added: {self.download.get('name', 'Unnamed')}")
 
@@ -21796,6 +23345,35 @@ class DownloadItem(QtWidgets.QFrame):
 
 # ---- main ----
 if __name__=="__main__":
+    # Single-instance lock, before ANY config mutation/splash: a
+    # second Gatorrent would fight the first over config.json, the
+    # libtorrent listen port, and the pool identity. The OS file
+    # lock releases itself on crash/kill (no stale lock). Test modes
+    # and an explicit --allow-multiple-instance bypass it.
+    _instance_lock = None
+    if not any(a in sys.argv for a in
+               ("--test", "--full-test", "--allow-multiple-instance")):
+        _instance_lock = SingleInstanceLock()
+        try:
+            _acquired = _instance_lock.acquire()
+        except OSError as _e:
+            print(f"[STARTUP] Single-instance lock unavailable ({_e}); "
+                  "continuing without it")
+            _acquired = True
+        if not _acquired:
+            print("[STARTUP] Gatorrent is already running; "
+                  "not starting a second instance.")
+            try:
+                _app = QtWidgets.QApplication(sys.argv)
+                QtWidgets.QMessageBox.information(
+                    None, "Gatorrent",
+                    "Gatorrent is already running.\n\n"
+                    "Only one instance can run at a time, so this "
+                    "launch was closed. Switch to the running "
+                    "Gatorrent window instead.")
+            except Exception:
+                pass
+            sys.exit(0)
     # Check if we should use smart startup (all downloads start stopped, then selectively resume)
     smart_startup = "--stop-all-downloads" in sys.argv or "--smart-startup" in sys.argv
 
@@ -21897,10 +23475,12 @@ if __name__=="__main__":
             except:
                 pass
 
-    # Set application icon
-    icon_path = os.path.join(os.path.dirname(__file__), "Art", "gatorrent_icon.ico")
-    if os.path.exists(icon_path):
-        app.setWindowIcon(QtGui.QIcon(icon_path))
+    # Set application icon (window/taskbar + macOS Dock)
+    try:
+        from app_icon import apply_app_icon
+        apply_app_icon(app=app)
+    except Exception:
+        pass
 
     # Show Terms of Service dialog (unless in test mode)
     if "--test" not in sys.argv and "--full-test" not in sys.argv and "--no-terms" not in sys.argv:
@@ -21919,8 +23499,11 @@ if __name__=="__main__":
     w=GatorrentApp()
 
     # Set window icon for main window as well
-    if os.path.exists(icon_path):
-        w.setWindowIcon(QtGui.QIcon(icon_path))
+    try:
+        from app_icon import apply_app_icon
+        apply_app_icon(window=w)
+    except Exception:
+        pass
 
     # Auto-open test logger in full test mode
     if full_test_mode:
@@ -21928,6 +23511,15 @@ if __name__=="__main__":
         w.setWindowTitle("Gatorrent - FULL TEST MODE")
 
     w.show()
+
+    # First-run onboarding (Phase 1 tutorial): coach mark on first run.
+    # Not in test mode (the coach mark would block automated checks).
+    if "--test" not in sys.argv and "--full-test" not in sys.argv:
+        QtCore.QTimer.singleShot(1200, w.maybe_show_first_run_onboarding)
+        # Boot update check: background thread, panel pops up only if a
+        # newer release exists and recorded authorizations say to ask.
+        QtCore.QTimer.singleShot(
+            2500, lambda: w.check_for_updates(manual=False))
 
     # Trigger auto-resume after UI is shown
     if hasattr(w, 'pending_auto_resume') and w.pending_auto_resume:

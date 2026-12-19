@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gatorrent — Single Ad Window Portal (app + footer anchor + client cycling)</title>
+<style>
+  :root{--bg:#17141f;--panel:#221d30;--panel2:#2a2340;--text:#ece8f7;--muted:#a79fc0;
+        --accent:#8b5cf6;--accent2:#a78bfa;--bad:#f87171;--ok:#4ade80;--line:#3b3357}
+  *{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--text);
+    font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+  main{max-width:860px;margin:0 auto;padding:28px 18px 60px}
+  h1{font-size:24px;margin:0 0 4px} .sub{color:var(--muted);margin:0 0 22px}
+  section{background:var(--panel);border:1px solid var(--line);border-radius:12px;
+    padding:18px;margin:0 0 16px}
+  h2{font-size:16px;margin:0 0 12px}
+  label{display:block;font-size:13px;color:var(--muted);margin:10px 0 4px}
+  input[type=text],input[type=number],select{width:100%;padding:9px 11px;border-radius:8px;
+    border:1px solid var(--line);background:var(--panel2);color:var(--text);font:inherit}
+  /* Popup footer anchor preview: fixed to the bottom of its mock page */
+  #footerMock{position:relative;height:190px;background:var(--panel2);
+    border:1px solid var(--line);border-radius:10px;overflow:hidden}
+  #footerMock .page{padding:14px;color:var(--muted);font-size:13px}
+  #footerPreview{position:absolute;left:0;right:0;bottom:0;background:#fff;color:#444;
+    border-top:1px solid #ccc;box-shadow:0 -4px 18px rgba(0,0,0,.25);
+    display:flex;align-items:center;justify-content:center;text-align:center;
+    padding:10px 44px 10px 14px;font-size:13px;transition:transform .35s ease}
+  #footerPreview .tag{position:absolute;left:8px;bottom:4px;font-size:10px;color:#888;font-weight:700}
+  #footerPreview .x{position:absolute;right:8px;top:8px;width:20px;height:20px;border-radius:10px;
+    background:#ff6b6b;color:#fff;border:0;padding:0;font-size:10px;line-height:20px}
+  #footerPreview.off{transform:translateY(110%)}
+  .row{display:flex;gap:14px;flex-wrap:wrap}.row>div{flex:1;min-width:180px}
+  .creative{border:1px solid var(--line);border-radius:10px;padding:12px;margin:0 0 12px}
+  button{background:var(--accent);color:#fff;border:0;border-radius:8px;
+    padding:9px 16px;font:inherit;font-weight:600;cursor:pointer}
+  button.ghost{background:transparent;border:1px solid var(--line);color:var(--text)}
+  button.danger{background:transparent;border:1px solid var(--bad);color:var(--bad)}
+  .bar{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}
+  #msg{min-height:22px;margin-top:10px;font-weight:600}
+  #msg.bad{color:var(--bad)} #msg.ok{color:var(--ok)}
+  /* The single ad window, previewed at its real 80px player height */
+  #preview{height:80px;background:#fff;color:#444;border:1px solid #ccc;border-radius:4px;
+    display:flex;align-items:center;justify-content:center;text-align:center;
+    padding:10px 44px 10px 14px;position:relative;font-size:13px}
+  #preview .tag{position:absolute;left:8px;bottom:4px;font-size:10px;color:#888;font-weight:700}
+  #preview .x{position:absolute;right:8px;top:8px;width:20px;height:20px;border-radius:10px;
+    background:#ff6b6b;color:#fff;border:0;padding:0;font-size:10px;line-height:20px}
+  #preview.off{opacity:.35}
+  textarea{width:100%;min-height:150px;border-radius:8px;border:1px solid var(--line);
+    background:var(--panel2);color:var(--text);font:12px/1.5 ui-monospace,monospace;padding:10px}
+  .note{color:var(--muted);font-size:13px}
+</style>
+</head>
+<body>
+<main>
+  <h1>Gatorrent — Single Ad Window Portal</h1>
+  <p class="sub">One ad window, managed from here, on every surface: the window in
+  the platform, the popup footer anchor on the Gatorrent page, and the cycling of
+  all the clients. Provider ads take the window only once loaded and
+  playing; if no provider ad loads/plays (off, loading, no-fill, blocked,
+  failed, timeout, ended) the house messages show as the fallback — the
+  window is never blank. Same rotation, nowhere else. Saving produces
+  <b>ad_config.json</b> — put it beside the app and beside the Gatorrent page;
+  both validate it and fall back to house ads if anything in it is invalid.
+  No third-party ad code runs from this page.</p>
+
+  <section>
+    <h2>Preview — the single window (80px, as in the player)</h2>
+    <div id="preview"><span id="previewText"></span>
+      <span class="tag">🎯 Ad</span><button class="x" title="Close advertisement">✕</button></div>
+    <div class="bar"><button class="ghost" id="nextBtn" type="button">Next creative ▸</button></div>
+  </section>
+
+  <section>
+    <h2>Preview — popup footer anchor on the Gatorrent page</h2>
+    <div id="footerMock"><div class="page">Gatorrent page… the anchor pops up
+      fixed to the bottom of the screen, over the page, closable.</div>
+      <div id="footerPreview"><span id="footerPreviewText"></span>
+        <span class="tag">🎯 Ad</span><button class="x" title="Close advertisement">✕</button></div>
+    </div>
+    <p class="note" id="cyclingNote"></p>
+  </section>
+
+  <section>
+    <h2>Window settings (app window + footer anchor + all clients)</h2>
+    <label><input type="checkbox" id="enabled"> Show the ad window</label>
+    <div class="row">
+      <div><label for="rotation">Rotation (seconds, 15–300)</label>
+        <input type="number" id="rotation" min="15" max="300" step="1"></div>
+      <div><label for="reopen">Reopen after close (seconds, 0 = stay closed)</label>
+        <input type="number" id="reopen" min="0" max="86400" step="1"></div>
+    </div>
+    <label><input type="checkbox" id="footerEnabled">
+      Popup footer anchor on the Gatorrent page</label>
+    <div class="row">
+      <div><label for="footerShowAfter">Footer pops up after (seconds, 0–3600)</label>
+        <input type="number" id="footerShowAfter" min="0" max="3600" step="1"></div>
+      <div><label for="footerHeight">Footer height (px, 40–160)</label>
+        <input type="number" id="footerHeight" min="40" max="160" step="1"></div>
+      <div><label for="cyclingMode">Cycling of all the clients</label>
+        <select id="cyclingMode">
+          <option value="synchronized">Synchronized — every client, same creative, flips together</option>
+          <option value="staggered">Staggered — clients spread across creatives, each cycles all</option>
+          <option value="local">Local — each client rotates on its own</option>
+        </select></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Provider ads (show only when loaded and playing)</h2>
+    <label><input type="checkbox" id="providerEnabled">
+      Provider ads enabled (none wired yet — house fallback shows until
+      a provider reports an ad playing)</label>
+    <div class="row"><div>
+      <label for="providerTimeout">Provider load timeout (seconds, 1–60;
+        house fallback shows while loading and after timeout)</label>
+      <input type="number" id="providerTimeout" min="1" max="60" step="1">
+    </div></div>
+    <div id="providerCreatives"></div>
+    <button class="ghost" id="addProviderBtn" type="button">+ Add provider creative</button>
+    <p class="note">Preview above shows the house fallback. A provider
+    creative replaces it only when the provider confirms it is playing;
+    no-fill, blocked, failed, timeout, or ended returns to house.</p>
+  </section>
+
+  <section>
+    <h2>House fallback creatives (show if no provider ad is playing, max 20)</h2>
+    <div id="creatives"></div>
+    <button class="ghost" id="addBtn" type="button">+ Add house creative</button>
+  </section>
+
+  <section>
+    <h2>Save / load</h2>
+    <div class="bar">
+      <button id="saveBtn" type="button">Download ad_config.json</button>
+      <button class="ghost" id="copyBtn" type="button">Copy JSON</button>
+      <label class="ghost" style="margin:0;padding:9px 16px;border:1px solid var(--line);
+        border-radius:8px;cursor:pointer;color:var(--text);font-weight:600">
+        Import JSON<input type="file" id="importFile" accept=".json,application/json" hidden></label>
+    </div>
+    <div id="msg" role="status"></div>
+    <label for="jsonOut">Current config (validated the same way the player validates it)</label>
+    <textarea id="jsonOut" readonly></textarea>
+    <p class="note">Text is plain text only (1–140 chars, no markup). Click URL must be
+    empty or https://. Anything else is refused here and again in the player.</p>
+  </section>
+</main>
+<script>
+"use strict";
+const DEFAULTS={version:1,enabled:true,rotation_seconds:30,reopen_after_close_seconds:120,
+ footer_anchor:{enabled:true,show_after_seconds:10,height_px:80},
+ client_cycling:{mode:"synchronized"},
+ provider:{enabled:false,load_timeout_seconds:5}, provider_creatives:[],
+ creatives:[
+  {id:"house-pool",text:"Gatorrent pool: share 2% of verified bandwidth, earn eggs in-platform.",
+   click_url:"https://garebear99.github.io/Gatorrent/"},
+  {id:"house-eggs",text:"Egging is live in-platform. Crypto comes after earned amounts validate.",
+   click_url:"https://garebear99.github.io/Gatorrent/"}]};
+let cfg=JSON.parse(JSON.stringify(DEFAULTS)), previewIdx=0;
+const $=id=>document.getElementById(id);
+
+function validate(c){
+  if(c.version!==1) throw new Error("version must be 1");
+  if(typeof c.enabled!=="boolean") throw new Error("enabled must be true/false");
+  if(!Number.isInteger(c.rotation_seconds)||c.rotation_seconds<15||c.rotation_seconds>300)
+    throw new Error("rotation must be an integer 15–300");
+  if(!Number.isInteger(c.reopen_after_close_seconds)||c.reopen_after_close_seconds<0||
+     c.reopen_after_close_seconds>86400) throw new Error("reopen must be an integer 0–86400");
+  c.footer_anchor=c.footer_anchor||{enabled:true,show_after_seconds:10,height_px:80};
+  c.client_cycling=c.client_cycling||{mode:"synchronized"};
+  if(typeof c.footer_anchor.enabled!=="boolean")
+    throw new Error("footer anchor enabled must be true/false");
+  if(!Number.isInteger(c.footer_anchor.show_after_seconds)||
+     c.footer_anchor.show_after_seconds<0||c.footer_anchor.show_after_seconds>3600)
+    throw new Error("footer show-after must be an integer 0–3600");
+  if(!Number.isInteger(c.footer_anchor.height_px)||
+     c.footer_anchor.height_px<40||c.footer_anchor.height_px>160)
+    throw new Error("footer height must be an integer 40–160");
+  if(!["synchronized","staggered","local"].includes(c.client_cycling.mode))
+    throw new Error("cycling mode must be synchronized, staggered, or local");
+  c.provider=c.provider||{enabled:false,load_timeout_seconds:5};
+  c.provider_creatives=c.provider_creatives||[];
+  if(typeof c.provider.enabled!=="boolean")
+    throw new Error("provider enabled must be true/false");
+  if(!Number.isInteger(c.provider.load_timeout_seconds)||
+     c.provider.load_timeout_seconds<1||c.provider.load_timeout_seconds>60)
+    throw new Error("provider load timeout must be an integer 1–60");
+  if(!Array.isArray(c.creatives)||c.creatives.length<1||c.creatives.length>20)
+    throw new Error("house fallback creatives must be 1–20");
+  if(!Array.isArray(c.provider_creatives)||c.provider_creatives.length>20)
+    throw new Error("provider creatives must be 0–20");
+  const seen=new Set();
+  for(const x of [...c.creatives,...c.provider_creatives]){
+    if(!/^[A-Za-z0-9_-]{1,40}$/.test(x.id)) throw new Error("bad creative id: "+x.id);
+    if(seen.has(x.id)) throw new Error("duplicate creative id: "+x.id);
+    seen.add(x.id);
+    if(!x.text||x.text.trim().length<1||x.text.trim().length>140)
+      throw new Error(x.id+": text must be 1–140 chars");
+    if(/[<>]/.test(x.text)) throw new Error(x.id+": plain text only, no markup");
+    if(x.click_url!==""){
+      if(!x.click_url.startsWith("https://")) throw new Error(x.id+": click URL must be https://");
+      if(/[\s<>"']/.test(x.click_url)) throw new Error(x.id+": click URL has illegal characters");
+      const host=x.click_url.slice(8).split("/")[0];
+      if(!host.includes(".")||host.startsWith(".")||host.endsWith("."))
+        throw new Error(x.id+": click URL host is not a domain");
+    }
+  }
+  return c;
+}
+function readForm(){
+  cfg.enabled=$("enabled").checked;
+  cfg.rotation_seconds=Number($("rotation").value);
+  cfg.reopen_after_close_seconds=Number($("reopen").value);
+  cfg.footer_anchor={enabled:$("footerEnabled").checked,
+    show_after_seconds:Number($("footerShowAfter").value),
+    height_px:Number($("footerHeight").value)};
+  cfg.client_cycling={mode:$("cyclingMode").value};
+  cfg.provider={enabled:$("providerEnabled").checked,
+    load_timeout_seconds:Number($("providerTimeout").value)};
+  const readList=sel=>[...document.querySelectorAll(sel)].map(el=>({
+    id:el.querySelector(".cid").value.trim(),
+    text:el.querySelector(".ctext").value.trim(),
+    click_url:el.querySelector(".curl").value.trim()}));
+  cfg.provider_creatives=readList("#providerCreatives .creative");
+  cfg.creatives=[...document.querySelectorAll("#creatives .creative")].map(el=>({
+    id:el.querySelector(".cid").value.trim(),
+    text:el.querySelector(".ctext").value.trim(),
+    click_url:el.querySelector(".curl").value.trim()}));
+  return cfg;
+}
+function render(){
+  cfg.footer_anchor=cfg.footer_anchor||{enabled:true,show_after_seconds:10,height_px:80};
+  cfg.client_cycling=cfg.client_cycling||{mode:"synchronized"};
+  cfg.provider=cfg.provider||{enabled:false,load_timeout_seconds:5};
+  cfg.provider_creatives=cfg.provider_creatives||[];
+  $("providerEnabled").checked=cfg.provider.enabled;
+  $("providerTimeout").value=cfg.provider.load_timeout_seconds;
+  $("enabled").checked=cfg.enabled;
+  $("rotation").value=cfg.rotation_seconds;
+  $("reopen").value=cfg.reopen_after_close_seconds;
+  $("footerEnabled").checked=cfg.footer_anchor.enabled;
+  $("footerShowAfter").value=cfg.footer_anchor.show_after_seconds;
+  $("footerHeight").value=cfg.footer_anchor.height_px;
+  $("cyclingMode").value=cfg.client_cycling.mode;
+  $("creatives").innerHTML="";
+  cfg.creatives.forEach((c,i)=>{
+    const d=document.createElement("div"); d.className="creative";
+    d.innerHTML=`<div class="row"><div><label>Id</label>
+      <input type="text" class="cid"></div>
+      <div><label>Click URL (https:// or empty)</label>
+      <input type="text" class="curl"></div></div>
+      <label>Text (plain, max 140)</label><input type="text" class="ctext" maxlength="140">
+      <div class="bar"><button class="danger" type="button">Remove</button></div>`;
+    d.querySelector(".cid").value=c.id;
+    d.querySelector(".curl").value=c.click_url;
+    d.querySelector(".ctext").value=c.text;
+    d.querySelector("button").onclick=()=>{readForm();cfg.creatives.splice(i,1);render();};
+    d.addEventListener("input",refresh);
+    $("creatives").appendChild(d);
+  });
+  $("providerCreatives").innerHTML="";
+  cfg.provider_creatives.forEach((c,i)=>{
+    const d=document.createElement("div"); d.className="creative";
+    d.innerHTML=`<div class="row"><div><label>Provider id</label>
+      <input type="text" class="cid"></div>
+      <div><label>Click URL (https:// or empty)</label>
+      <input type="text" class="curl"></div></div>
+      <label>Text (plain, max 140)</label><input type="text" class="ctext" maxlength="140">
+      <div class="bar"><button class="danger" type="button">Remove</button></div>`;
+    d.querySelector(".cid").value=c.id;
+    d.querySelector(".curl").value=c.click_url;
+    d.querySelector(".ctext").value=c.text;
+    d.querySelector("button").onclick=()=>{readForm();cfg.provider_creatives.splice(i,1);render();};
+    d.addEventListener("input",refresh);
+    $("providerCreatives").appendChild(d);
+  });
+  refresh();
+}
+function refresh(){
+  readForm();
+  const msg=$("msg");
+  try{
+    validate(cfg);
+    $("jsonOut").value=JSON.stringify(cfg,null,2)+"\n";
+    msg.textContent="Valid — ready to download."; msg.className="ok";
+    $("saveBtn").disabled=false;
+  }catch(e){
+    $("jsonOut").value=""; msg.textContent=e.message; msg.className="bad";
+    $("saveBtn").disabled=true;
+  }
+  const c=cfg.creatives[previewIdx%Math.max(1,cfg.creatives.length)];
+  $("previewText").textContent=c?c.text:"";
+  $("preview").classList.toggle("off",!cfg.enabled);
+  $("footerPreviewText").textContent=c?c.text:"";
+  $("footerPreview").style.minHeight=(cfg.footer_anchor.height_px||80)+"px";
+  $("footerPreview").classList.toggle("off",
+    !(cfg.enabled&&cfg.footer_anchor.enabled));
+  const mode=cfg.client_cycling.mode;
+  $("cyclingNote").textContent=
+    mode==="synchronized"
+      ? "Synchronized: every desktop client and the footer anchor show the same creative and flip together every "+cfg.rotation_seconds+"s."
+    : mode==="staggered"
+      ? "Staggered: clients spread across the creatives by client-id hash; each still cycles through all of them every "+cfg.rotation_seconds+"s. Web visitors follow the synchronized slot."
+      : "Local: each client rotates on its own timer every "+cfg.rotation_seconds+"s.";
+}
+$("nextBtn").onclick=()=>{previewIdx++;refresh();};
+$("addBtn").onclick=()=>{readForm();
+  cfg.creatives.push({id:"house-"+(cfg.creatives.length+1),text:"",click_url:""});render();};
+$("addProviderBtn").onclick=()=>{readForm();
+  cfg.provider_creatives.push({id:"provider-"+(cfg.provider_creatives.length+1),text:"",click_url:""});render();};
+$("saveBtn").onclick=()=>{
+  const blob=new Blob([$("jsonOut").value],{type:"application/json"});
+  const a=document.createElement("a");a.href=URL.createObjectURL(blob);
+  a.download="ad_config.json";a.click();URL.revokeObjectURL(a.href);};
+$("copyBtn").onclick=async()=>{await navigator.clipboard.writeText($("jsonOut").value);
+  $("msg").textContent="Copied.";$("msg").className="ok";};
+$("importFile").onchange=async e=>{
+  try{cfg=validate(JSON.parse(await e.target.files[0].text()));previewIdx=0;render();}
+  catch(err){$("msg").textContent="Import refused: "+err.message;$("msg").className="bad";}};
+["enabled","rotation","reopen","footerEnabled","footerShowAfter",
+ "footerHeight","cyclingMode","providerEnabled","providerTimeout"]
+ .forEach(id=>$(id).addEventListener("input",refresh));
+render();
+</script>
+</body>
+</html>

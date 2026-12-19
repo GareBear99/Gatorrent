@@ -1,0 +1,9 @@
+{
+  "schema": "gatorrent-discovery-bootstrap/1",
+  "enabled": true,
+  "discovery_url": "https://garebear-gatorrent-discovery.admension.workers.dev",
+  "mode": "event-driven",
+  "cache_seconds": 1800,
+  "announcement_ttl_seconds": 172800,
+  "bootstrap_url": "https://garebear99.github.io/Gatorrent/pool-seed"
+}

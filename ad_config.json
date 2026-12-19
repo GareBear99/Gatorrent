@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "enabled": true,
+  "rotation_seconds": 30,
+  "reopen_after_close_seconds": 120,
+  "footer_anchor": {
+    "enabled": true,
+    "show_after_seconds": 10,
+    "height_px": 80
+  },
+  "client_cycling": {
+    "mode": "synchronized"
+  },
+  "provider": {
+    "enabled": false,
+    "load_timeout_seconds": 5
+  },
+  "provider_creatives": [],
+  "creatives": [
+    {
+      "id": "house-pool",
+      "text": "Gatorrent pool: share 2% of verified bandwidth, earn eggs in-platform.",
+      "click_url": "https://garebear99.github.io/Gatorrent/"
+    },
+    {
+      "id": "house-eggs",
+      "text": "Egging is live in-platform. Crypto comes after earned amounts validate.",
+      "click_url": "https://garebear99.github.io/Gatorrent/"
+    }
+  ]
+}

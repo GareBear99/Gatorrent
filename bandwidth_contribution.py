@@ -10,7 +10,9 @@ import threading
 import socket
 import json
 import requests
-import speedtest
+# NOTE: `speedtest` is imported lazily inside run_speed_test() only.
+# A speed test saturates the user's link, so it must never happen as a
+# side effect of import, startup, or monitoring -- explicit call only.
 import psutil
 from PyQt5 import QtCore, QtWidgets
 from datetime import datetime, timedelta
@@ -24,6 +26,15 @@ class BandwidthContributionSystem(QtCore.QObject):
     
     bandwidth_measured = QtCore.pyqtSignal(float, float)  # upload, download speeds
     contribution_status = QtCore.pyqtSignal(str)  # status message
+
+    # Waste audit: a speed test is an explicit, user-initiated action.
+    # A successful result is cached for 30 minutes (the old automatic
+    # re-test interval) and a failure for 60 s, so repeated explicit
+    # calls inside the window reuse the cache instead of re-saturating
+    # the link. run_speed_test(force=True) bypasses the cache, never
+    # the single-flight guard.
+    SPEED_TEST_CACHE_SECONDS = 30 * 60.0
+    SPEED_TEST_FAILURE_CACHE_SECONDS = 60.0
     
     def __init__(self, config_manager=None):
         super().__init__()
@@ -89,10 +100,30 @@ class BandwidthContributionSystem(QtCore.QObject):
         self.bandwidth_redistributed_mbps = 0.0  # Bandwidth being redistributed from server
         self.redistribution_rate = 0.0  # Rate of redistribution from server pool
         
-        # Timers and threads
-        self.speed_test_timer = QtCore.QTimer()
-        self.speed_test_timer.timeout.connect(self.run_speed_test)
+        # Timers and threads. Created ONCE here and only started/stopped
+        # by start/stop_bandwidth_monitoring -- the old code built a new
+        # pair of timers on every start call (settings save included),
+        # stacking duplicate 10 s/15 s wakeups that were never stopped.
+        # There is deliberately NO speed-test timer: no automatic or
+        # periodic speed tests, ever (see run_speed_test).
+        self.speed_test_timer = None  # compat attr; never created/started
+        self.server_stats_timer = QtCore.QTimer(self)
+        self.server_stats_timer.timeout.connect(self.request_server_stats)
+        self.torrent_cleanup_timer = QtCore.QTimer(self)
+        self.torrent_cleanup_timer.timeout.connect(
+            self.cleanup_stale_torrent_data)
+        self._monitoring_active = False
         self.contribution_thread = None
+
+        # Speed-test single-flight + cache state (lock-guarded; the
+        # worker thread is the only writer of the cached result).
+        self._speed_test_lock = threading.Lock()
+        self._speed_test_in_flight = False
+        self._speed_test_thread = None
+        self._cached_upload_mbps = None
+        self._cached_download_mbps = None
+        self._last_speed_test_success = None  # time.monotonic()
+        self._last_speed_test_failure = None  # time.monotonic()
         
         # Load settings
         self.load_settings()
@@ -134,37 +165,87 @@ class BandwidthContributionSystem(QtCore.QObject):
             self.config_manager.set("bandwidth_contribution", config)
     
     def start_bandwidth_monitoring(self):
-        """Start monitoring bandwidth and contributing (always active)"""
+        """Start monitoring timers (idempotent).
+
+        Waste audit: this must NOT run a speed test. The old version ran
+        one immediately and then every 30 minutes, saturating the user's
+        link at startup and forever after, and built a fresh pair of
+        timers on every call so repeated calls (e.g. each settings save)
+        stacked duplicate timers. Speed tests now happen only via an
+        explicit run_speed_test() call. The two monitoring timers are
+        created once in __init__; starting an already-running timer is a
+        no-op here instead of a restart/stack.
+        """
         # Base contribution is always enabled while app is running
         self.user_consent = True
-        
-        # Run initial speed test
-        self.run_speed_test()
-        
-        # Schedule periodic speed tests (every 30 minutes)
-        self.speed_test_timer.start(30 * 60 * 1000)  # 30 minutes
-        
-        # Start periodic server stats updates (every 10 seconds)
-        self.server_stats_timer = QtCore.QTimer()
-        self.server_stats_timer.timeout.connect(self.request_server_stats)
-        self.server_stats_timer.start(10000)
-        
-        # Start torrent data cleanup timer (every 15 seconds)
-        self.torrent_cleanup_timer = QtCore.QTimer()
-        self.torrent_cleanup_timer.timeout.connect(self.cleanup_stale_torrent_data)
-        self.torrent_cleanup_timer.start(15000)
-        
-        self.log_event("[BANDWIDTH] Bandwidth monitoring started (always active)")
-    
-    def run_speed_test(self):
-        """Run speed test in background thread"""
+
+        if self._monitoring_active:
+            return
+        self._monitoring_active = True
+
+        # Server stats: request_server_stats() is a no-op unless
+        # contributing, so 10 s was pure wakeup waste; 60 s is plenty.
+        if not self.server_stats_timer.isActive():
+            self.server_stats_timer.start(60000)
+        # Torrent data cleanup (stale threshold is 30 s).
+        if not self.torrent_cleanup_timer.isActive():
+            self.torrent_cleanup_timer.start(15000)
+
+        self.log_event("[BANDWIDTH] Bandwidth monitoring started "
+                       "(no automatic speed test)")
+
+    def stop_bandwidth_monitoring(self):
+        """Stop the monitoring timers (idempotent)."""
+        self._monitoring_active = False
+        self.server_stats_timer.stop()
+        self.torrent_cleanup_timer.stop()
+
+    def run_speed_test(self, force: bool = False) -> bool:
+        """Explicitly run a speed test in a background thread.
+
+        This is the ONLY entry point that runs a speed test -- nothing
+        calls it automatically. Single-flight: a call while a test is
+        already running is refused. Cached: a call within
+        SPEED_TEST_CACHE_SECONDS of the last success (or
+        SPEED_TEST_FAILURE_CACHE_SECONDS of the last failure) reuses the
+        cached result instead of re-saturating the link, unless
+        force=True. Returns True if a test was started.
+        """
+        now = time.monotonic()
+        with self._speed_test_lock:
+            if self._speed_test_in_flight:
+                self.log_event("[BANDWIDTH] Speed test already running; "
+                               "ignoring duplicate request")
+                return False
+            if not force:
+                if (self._last_speed_test_success is not None
+                        and now - self._last_speed_test_success
+                        < self.SPEED_TEST_CACHE_SECONDS):
+                    cached = (self._cached_upload_mbps,
+                              self._cached_download_mbps)
+                    self.contribution_status.emit(
+                        f"Speed test cached: {cached[0]:.2f} Mbps up, "
+                        f"{cached[1]:.2f} Mbps down")
+                    self.log_event("[BANDWIDTH] Speed test served from "
+                                   "cache; link not re-tested")
+                    return False
+                if (self._last_speed_test_failure is not None
+                        and now - self._last_speed_test_failure
+                        < self.SPEED_TEST_FAILURE_CACHE_SECONDS):
+                    self.contribution_status.emit(
+                        "Speed test failed recently; not retrying yet")
+                    return False
+            self._speed_test_in_flight = True
+
         def speed_test_worker():
             try:
                 self.contribution_status.emit("Measuring internet speed...")
-                
+
+                # Lazy import: only an explicit test pays for / needs it.
+                import speedtest
                 st = speedtest.Speedtest()
                 st.get_best_server()
-                
+
                 # Measure download and upload speeds (bits/sec from speedtest)
                 download_bps = st.download()
                 upload_bps = st.upload()
@@ -174,10 +255,16 @@ class BandwidthContributionSystem(QtCore.QObject):
                 download_mbps = bits_per_sec_to_mbps(download_bps)
                 upload_mbps = bits_per_sec_to_mbps(upload_bps)
 
+                with self._speed_test_lock:
+                    self._cached_upload_mbps = upload_mbps
+                    self._cached_download_mbps = download_mbps
+                    self._last_speed_test_success = time.monotonic()
+                    self._last_speed_test_failure = None
+
                 # S7: publish the immutable measurement; the GUI-thread
                 # slot (on_bandwidth_measured) applies it to the attributes
                 # and runs the contribution decision. The worker thread
-                # writes nothing shared.
+                # writes nothing shared (cache above is lock-guarded).
                 self.measurement_buffer.publish((upload_mbps, download_mbps, "ok"))
 
                 # Emit signal as a wake-up only (args kept for compat)
@@ -185,15 +272,23 @@ class BandwidthContributionSystem(QtCore.QObject):
 
                 self.log_event(f"[BANDWIDTH] Speed test: {upload_mbps:.2f} Mbps up, "
                              f"{download_mbps:.2f} Mbps down")
-                
+
             except Exception as e:
+                with self._speed_test_lock:
+                    self._last_speed_test_failure = time.monotonic()
                 self.log_event(f"[ERROR] Speed test failed: {e}")
                 self.measurement_buffer.publish((0.0, 0.0, "failed"))
                 self.contribution_status.emit("Speed test failed")
-        
+            finally:
+                with self._speed_test_lock:
+                    self._speed_test_in_flight = False
+
         # Run in thread to avoid blocking UI
-        thread = threading.Thread(target=speed_test_worker, daemon=True)
+        thread = threading.Thread(target=speed_test_worker, daemon=True,
+                                  name="explicit-speed-test")
+        self._speed_test_thread = thread
         thread.start()
+        return True
     
     def calculate_contribution_speed(self):
         """Calculate base and bonus bandwidth contribution"""
@@ -580,7 +675,7 @@ class BandwidthContributionSystem(QtCore.QObject):
         gat_balance_layout = QtWidgets.QHBoxLayout()
         gat_balance_layout.addWidget(QtWidgets.QLabel(f"💰 GAT Tokens: {self.egging_system.gat_balance:.4f}"))
         gat_usd_value = self.egging_system.gat_balance * coin_stats['gat_exchange_rate_usd']
-        gat_balance_layout.addWidget(QtWidgets.QLabel(f"(≈ ${gat_usd_value:.2f} USD)"))
+        gat_balance_layout.addWidget(QtWidgets.QLabel(f"(in-platform; not deployed, no market price)"))
         gat_balance_layout.addStretch()
         egging_layout.addLayout(gat_balance_layout)
         
@@ -588,14 +683,14 @@ class BandwidthContributionSystem(QtCore.QObject):
         dino_balance_layout = QtWidgets.QHBoxLayout()
         dino_balance_layout.addWidget(QtWidgets.QLabel(f"🦕 DINO Tokens: {self.egging_system.dino_balance:.6f}"))
         dino_usd_value = self.egging_system.dino_balance * coin_stats['dino_exchange_rate_usd']
-        dino_balance_layout.addWidget(QtWidgets.QLabel(f"(≈ ${dino_usd_value:.2f} USD)"))
+        dino_balance_layout.addWidget(QtWidgets.QLabel(f"(in-platform; not deployed, no market price)"))
         dino_balance_layout.addStretch()
         egging_layout.addLayout(dino_balance_layout)
         
         # Market cap information
         market_cap_layout = QtWidgets.QHBoxLayout()
-        market_cap_layout.addWidget(QtWidgets.QLabel(f"💹 GAT Market Cap: ${coin_stats['gat_market_cap_usd']:,.0f}"))
-        market_cap_layout.addWidget(QtWidgets.QLabel(f"🦕 DINO Market Cap: ${coin_stats['dino_market_cap_usd']:,.0f}"))
+        market_cap_layout.addWidget(QtWidgets.QLabel(f"💹 GAT: not deployed, no market price"))
+        market_cap_layout.addWidget(QtWidgets.QLabel(f"🦕 DINO: not deployed, no market price"))
         egging_layout.addLayout(market_cap_layout)
         
         # User rank
@@ -614,14 +709,14 @@ class BandwidthContributionSystem(QtCore.QObject):
         egging_layout.addLayout(croc_dino_layout)
         
         # Staking section
-        staking_group = QtWidgets.QGroupBox("💹 Governance Staking (38% APR)")
+        staking_group = QtWidgets.QGroupBox("💹 Governance (staking not available)")
         staking_layout = QtWidgets.QVBoxLayout(staking_group)
         
         # Governance token balance
         gov_balance_layout = QtWidgets.QHBoxLayout()
-        gov_balance_layout.addWidget(QtWidgets.QLabel(f"🏦 GATGOV Tokens: {gat_stats['governance_balance']:.4f}"))
-        gov_usd_value = gat_stats['governance_balance'] * coin_stats.get('governance_exchange_rate_usd', 10.0)
-        gov_balance_layout.addWidget(QtWidgets.QLabel(f"(≈ ${gov_usd_value:.2f} USD)"))
+        gov_balance_layout.addWidget(QtWidgets.QLabel(f"🏦 GAT Governance Tokens: {gat_stats['governance_balance']:.4f}"))
+        gov_usd_value = gat_stats['governance_balance'] * coin_stats.get('governance_exchange_rate_usd', 0.0)
+        gov_balance_layout.addWidget(QtWidgets.QLabel(f"(in-platform; not deployed, no market price)"))
         staking_layout.addLayout(gov_balance_layout)
         
         # Staked assets
@@ -632,13 +727,13 @@ class BandwidthContributionSystem(QtCore.QObject):
         
         # Pending rewards
         if gat_stats['pending_staking_rewards'] > 0:
-            rewards_label = QtWidgets.QLabel(f"✨ Pending Rewards: {gat_stats['pending_staking_rewards']:.4f} GATGOV")
+            rewards_label = QtWidgets.QLabel(f"✨ Pending Rewards: {gat_stats['pending_staking_rewards']:.4f} GAT")
             rewards_label.setStyleSheet("color: #28a745; font-weight: bold;")
             staking_layout.addWidget(rewards_label)
         
         # Governance market cap
-        gov_market_cap = coin_stats.get('governance_market_cap_usd', 69_000_000)
-        staking_layout.addWidget(QtWidgets.QLabel(f"💹 Governance Market Cap: ${gov_market_cap:,.0f}"))
+        gov_market_cap = coin_stats.get('governance_market_cap_usd', 0)
+        staking_layout.addWidget(QtWidgets.QLabel(f"💹 Governance: not deployed, no market price"))
         
         egging_layout.addWidget(staking_group)
         
@@ -785,9 +880,11 @@ class BandwidthContributionSystem(QtCore.QObject):
         self.save_settings()
         
         if enabled:
+            # Idempotent; does not run a speed test.
             self.start_bandwidth_monitoring()
         else:
             self.stop_contribution()
+            self.stop_bandwidth_monitoring()
         
         dialog.accept()
     

@@ -1,0 +1,252 @@
+<!-- Gatorrent public page: popup footer anchor for the single ad window.
+     Gary's direction (2026-12-10): the portal manages this footer anchor
+     and the cycling of all the clients, not just the in-app window.
+     Drop this fragment into index.html before </body> and publish the
+     same ad_config.json the portal exports beside it (same origin).
+     It reads that one config: same creatives, same rotation, same
+     synchronized cycling as every desktop client (epoch-boundary flip),
+     popup after footer_anchor.show_after_seconds, close collapses and
+     reopens after reopen_after_close_seconds (0 = stay closed).
+     House fallback (Gary, 2026-12-10): the house messages show
+     whenever no ad from a provider is loaded and playing -- provider
+     off, still loading, no-fill, blocked, failed, timed out, or
+     ended. A provider integration (none wired yet) reports through
+     window.GatorrentAdProvider.beginLoad()/playing(id)/noFill(reason)/
+     ended(); only playing() replaces the house message, and the load
+     timeout falls back to house automatically. Missing/invalid config
+     = embedded house ads, never a broken page, never an unvalidated
+     creative: plain text via textContent only, https click URLs only,
+     no external scripts, no ad network. -->
+<style>
+  #gatorrent-footer-anchor{position:fixed;left:0;right:0;bottom:0;z-index:9999;
+    transform:translateY(110%);transition:transform .35s ease;
+    background:#fff;color:#444;border-top:1px solid #ccc;
+    box-shadow:0 -4px 18px rgba(0,0,0,.25);
+    display:flex;align-items:center;justify-content:center;text-align:center;
+    padding:10px 48px 10px 16px;font:13px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+  #gatorrent-footer-anchor.gfa-show{transform:translateY(0)}
+  #gatorrent-footer-anchor .gfa-text{color:#444;text-decoration:none}
+  #gatorrent-footer-anchor a.gfa-text:hover{text-decoration:underline}
+  #gatorrent-footer-anchor .gfa-tag{position:absolute;left:8px;bottom:4px;
+    font-size:10px;color:#888;font-weight:700}
+  #gatorrent-footer-anchor .gfa-x{position:absolute;right:8px;top:8px;width:20px;
+    height:20px;border-radius:10px;background:#ff6b6b;color:#fff;border:0;
+    padding:0;font-size:10px;line-height:20px;cursor:pointer}
+  @media (max-width:640px){#gatorrent-footer-anchor{padding:10px 40px 16px 12px}}
+</style>
+<div id="gatorrent-footer-anchor" role="complementary" aria-label="Advertisement" hidden>
+  <span class="gfa-tag">&#127919; Ad</span>
+  <span class="gfa-text" id="gfa-creative"></span>
+  <button class="gfa-x" id="gfa-close" type="button" title="Close advertisement">&#10005;</button>
+</div>
+<script>
+(function () {
+  "use strict";
+  var HOUSE = { version: 1, enabled: true, rotation_seconds: 30,
+    reopen_after_close_seconds: 120,
+    footer_anchor: { enabled: true, show_after_seconds: 10, height_px: 80 },
+    client_cycling: { mode: "synchronized" },
+    provider: { enabled: false, load_timeout_seconds: 5 },
+    provider_creatives: [],
+    creatives: [
+      { id: "house-pool",
+        text: "Gatorrent pool: share 2% of verified bandwidth, earn eggs in-platform.",
+        click_url: "https://garebear99.github.io/Gatorrent/" },
+      { id: "house-eggs",
+        text: "Egging is live in-platform. Crypto comes after earned amounts validate.",
+        click_url: "https://garebear99.github.io/Gatorrent/" } ] };
+  var bar = document.getElementById("gatorrent-footer-anchor");
+  var slot = document.getElementById("gfa-creative");
+  var cfg = HOUSE, timer = null, reopenTimer = null, localIndex = -1;
+  var closedUntil = 0, started = false, resolveReady = null;
+  // The Google loader waits on this so it can never race the config
+  // fetch and wrongly conclude the provider is off for this page load.
+  window.GatorrentAdConfigReady = new Promise(function (resolve) {
+    resolveReady = resolve;
+  });
+  // Provider state: house fallback shows in every state except a
+  // confirmed "playing". No provider wired yet = "off", house shows.
+  var providerState = "off", providerCreativeId = null,
+      providerDeadline = null, providerTimer = null;
+
+  function valid(c) {  // mirrors ad_portal.py; fail closed to house ads
+    if (!c || c.version !== 1 || typeof c.enabled !== "boolean") return false;
+    if (!Number.isInteger(c.rotation_seconds) ||
+        c.rotation_seconds < 15 || c.rotation_seconds > 300) return false;
+    if (!Number.isInteger(c.reopen_after_close_seconds) ||
+        c.reopen_after_close_seconds < 0 ||
+        c.reopen_after_close_seconds > 86400) return false;
+    var f = c.footer_anchor || {}, cy = c.client_cycling || {};
+    if (typeof f.enabled !== "boolean" ||
+        !Number.isInteger(f.show_after_seconds) ||
+        f.show_after_seconds < 0 || f.show_after_seconds > 3600 ||
+        !Number.isInteger(f.height_px) || f.height_px < 40 || f.height_px > 160)
+      return false;
+    if (["synchronized", "staggered", "local"].indexOf(cy.mode) < 0) return false;
+    var pv = c.provider || { enabled: false, load_timeout_seconds: 5 };
+    if (typeof pv.enabled !== "boolean" ||
+        !Number.isInteger(pv.load_timeout_seconds) ||
+        pv.load_timeout_seconds < 1 || pv.load_timeout_seconds > 60)
+      return false;
+    c.provider = pv;
+    if (!Array.isArray(c.provider_creatives)) c.provider_creatives = [];
+    if (c.provider_creatives.length > 20) return false;
+    if (!Array.isArray(c.creatives) || c.creatives.length < 1 ||
+        c.creatives.length > 20) return false;
+    var seen = {}, all = c.creatives.concat(c.provider_creatives);
+    for (var i = 0; i < all.length; i++) {
+      var x = all[i];
+      if (!x || !/^[A-Za-z0-9_-]{1,40}$/.test(x.id) || seen[x.id]) return false;
+      seen[x.id] = 1;
+      if (typeof x.text !== "string" || x.text.trim().length < 1 ||
+          x.text.trim().length > 140 || /[<>]/.test(x.text)) return false;
+      if (x.click_url !== "") {
+        if (typeof x.click_url !== "string" ||
+            x.click_url.indexOf("https://") !== 0 ||
+            /[\s<>"']/.test(x.click_url)) return false;
+        var host = x.click_url.slice(8).split("/")[0];
+        // Reject userinfo (https://trusted@evil/) and explicit ports:
+        // the visible host must be the real destination.
+        if (host.indexOf("@") >= 0 || host.indexOf(":") >= 0)
+          return false;
+        if (host.indexOf(".") < 0 || host.charAt(0) === "." ||
+            host.charAt(host.length - 1) === ".") return false;
+      }
+    }
+    return true;
+  }
+  function providerActive() {
+    if (providerState === "loading" && providerDeadline !== null &&
+        Date.now() >= providerDeadline) {
+      providerState = "timeout"; providerCreativeId = null;  // house fallback
+    }
+    return providerState === "playing" &&
+           cfg.provider.enabled && cfg.provider_creatives.length > 0;
+  }
+  function creativeNow() {
+    // House fallback unless a provider ad is confirmed playing.
+    if (providerActive()) {
+      if (providerCreativeId) {
+        for (var j = 0; j < cfg.provider_creatives.length; j++)
+          if (cfg.provider_creatives[j].id === providerCreativeId)
+            return cfg.provider_creatives[j];
+      }
+      var pw = Math.floor(Date.now() / 1000 / cfg.rotation_seconds);
+      return cfg.provider_creatives[pw % cfg.provider_creatives.length];
+    }
+    var list = cfg.creatives, mode = cfg.client_cycling.mode;
+    if (mode === "local") {
+      localIndex = (localIndex + 1) % list.length;
+      return list[localIndex];
+    }
+    // Synchronized (and staggered web visitors, who have no client id):
+    // same epoch window as every desktop client, so all flip together.
+    var win = Math.floor(Date.now() / 1000 / cfg.rotation_seconds);
+    return list[win % list.length];
+  }
+  function msUntilFlip() {
+    if (cfg.client_cycling.mode === "local") return cfg.rotation_seconds * 1000;
+    var now = Date.now() / 1000;
+    return Math.max(50, (cfg.rotation_seconds - (now % cfg.rotation_seconds)) * 1000);
+  }
+  function render() {
+    var c = creativeNow();
+    slot.textContent = "";
+    if (c.click_url) {
+      var a = document.createElement("a");
+      a.className = "gfa-text"; a.href = c.click_url;
+      a.rel = "noopener noreferrer"; a.textContent = c.text;
+      slot.appendChild(a);
+    } else {
+      slot.textContent = c.text;
+    }
+  }
+  function schedule() {
+    clearTimeout(timer);
+    timer = setTimeout(function () { render(); schedule(); }, msUntilFlip());
+  }
+  function show() {
+    if (!cfg.enabled || !cfg.footer_anchor.enabled) return;
+    closedUntil = 0;
+    // A provider ad already playing owns the bar; house stays hidden
+    // behind it instead of stacking a second visible bar.
+    bar.style.visibility = providerActive() ? "hidden" : "";
+    bar.style.minHeight = cfg.footer_anchor.height_px + "px";
+    bar.hidden = false;
+    render(); schedule();
+    requestAnimationFrame(function () { bar.classList.add("gfa-show"); });
+  }
+  document.getElementById("gfa-close").addEventListener("click", function () {
+    bar.classList.remove("gfa-show");
+    closedUntil = cfg.reopen_after_close_seconds > 0
+      ? Date.now() + cfg.reopen_after_close_seconds * 1000 : Infinity;
+    clearTimeout(timer);
+    setTimeout(function () { bar.hidden = true; }, 400);
+    if (cfg.reopen_after_close_seconds > 0) {
+      clearTimeout(reopenTimer);
+      reopenTimer = setTimeout(show, cfg.reopen_after_close_seconds * 1000);
+    }
+  });
+  function start() {
+    if (started) return;
+    started = true;
+    if (resolveReady) resolveReady(cfg);
+    if (cfg.enabled && cfg.footer_anchor.enabled)
+      setTimeout(show, cfg.footer_anchor.show_after_seconds * 1000);
+  }
+  // Provider integration point (none wired yet): only playing()
+  // replaces the house fallback; every other outcome keeps/shows it.
+  window.GatorrentAdProvider = {
+    isClosed: function () { return Date.now() < closedUntil; },
+    beginLoad: function () {
+      if (this.isClosed()) return false;
+      if (!cfg.provider.enabled || !cfg.provider_creatives.length) {
+        providerState = "off"; return false;
+      }
+      providerState = "loading";  // house keeps showing while loading
+      providerDeadline = Date.now() +
+        cfg.provider.load_timeout_seconds * 1000;
+      clearTimeout(providerTimer);
+      providerTimer = setTimeout(function () {
+        if (providerState === "loading") {
+          providerState = "timeout"; providerCreativeId = null;
+          if (!bar.hidden) render();  // house fallback, never blank
+        }
+      }, cfg.provider.load_timeout_seconds * 1000);
+      return true;
+    },
+    playing: function (id) {
+      if (this.isClosed()) return false;
+      var ids = cfg.provider_creatives.map(function (x) { return x.id; });
+      if (!cfg.provider.enabled || (id && ids.indexOf(id) < 0)) return false;
+      providerState = "playing"; providerCreativeId = id || null;
+      providerDeadline = null; clearTimeout(providerTimer);
+      if (!bar.hidden) render();
+      return true;
+    },
+    noFill: function (reason) {  // no-fill / blocked / failed
+      providerState = ["no_fill", "blocked", "failed"].indexOf(reason) >= 0
+        ? reason : "no_fill";
+      providerCreativeId = null; providerDeadline = null;
+      clearTimeout(providerTimer);
+      if (!bar.hidden) render();  // house fallback shows
+      return providerState;
+    },
+    ended: function () { return this.noFill("no_fill"); },
+    state: function () { providerActive(); return providerState; }
+  };
+  // Config fetch is time-boxed: a hung request must never leave the
+  // footer missing -- embedded house ads start instead.
+  var fetchOpts = { cache: "no-store" }, abortTimer = null;
+  if (window.AbortController) {
+    var controller = new AbortController();
+    fetchOpts.signal = controller.signal;
+    abortTimer = setTimeout(function () { controller.abort(); }, 5000);
+  }
+  fetch("ad_config.json?t=" + Date.now(), fetchOpts)
+    .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+    .then(function (c) { if (valid(c)) cfg = c; })
+    .catch(function () { /* no/invalid config: house ads, same cycling */ })
+    .then(function () { clearTimeout(abortTimer); start(); });
+})();
+</script>

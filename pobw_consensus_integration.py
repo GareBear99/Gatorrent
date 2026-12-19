@@ -18,6 +18,13 @@ from enhanced_pobw_clean_system import EnhancedCleanPOBWSystem, BoardWideConsens
 from gatorrent_common import TripleBuffer, save_secret_json
 import logging
 
+# Client-init retry bounds: a failed initialize (e.g. no measured speed
+# yet) is retried with backoff, not every integration-loop tick, and
+# each distinct failure is logged once per client id.
+CLIENT_INIT_RETRY_INITIAL = 30.0    # seconds before first retry
+CLIENT_INIT_RETRY_MAX = 1800.0      # backoff cap
+MAX_EGGING_CONTRIBUTION_STEPS = 10000
+
 class POBWConsensusIntegration:
     """Integration layer between POBW consensus system and main application"""
 
@@ -38,6 +45,12 @@ class POBWConsensusIntegration:
         # thread is the single writer; the GUI thread polls `latest` on its
         # own timer and applies the label updates there (no Qt calls here).
         self.balances_buffer = TripleBuffer()
+        # Client-init retry state: which id was last attempted, when it
+        # may be retried, current backoff, and what was already logged.
+        self._client_init_attempted_id = None
+        self._client_init_next_retry_at = 0.0
+        self._client_init_backoff = CLIENT_INIT_RETRY_INITIAL
+        self._client_init_logged = set()
         # Fingerprint of the last web_stats.json write (stats gen, balances gen).
         self._last_web_stats_fingerprint = None
 
@@ -66,18 +79,55 @@ class POBWConsensusIntegration:
 
         print("🚀 POBW Consensus Integration started")
 
-    def initialize_client_from_app(self) -> bool:
-        """Initialize client connection using main app's client ID and settings"""
+    def _log_client_init_once(self, client_id, reason, message):
+        """Log a client-init failure once per (client id, reason)."""
+        key = (client_id, reason)
+        if key not in self._client_init_logged:
+            if len(self._client_init_logged) >= 1000:
+                self._client_init_logged.clear()
+            self._client_init_logged.add(key)
+            print(message)
+
+    def _client_init_failed(self, attempted_id):
+        """Remember the attempted id and schedule the next retry."""
+        if attempted_id != self._client_init_attempted_id:
+            self._client_init_backoff = CLIENT_INIT_RETRY_INITIAL
+        self._client_init_attempted_id = attempted_id
+        self._client_init_next_retry_at = time.time() + self._client_init_backoff
+        self._client_init_backoff = min(
+            self._client_init_backoff * 2, CLIENT_INIT_RETRY_MAX)
+        return False
+
+    def initialize_client_from_app(self, force: bool = False) -> bool:
+        """Initialize client connection using main app's client ID and settings.
+
+        A failed attempt is remembered (attempted id + next-retry time
+        with doubling backoff to CLIENT_INIT_RETRY_MAX) so the
+        integration loop does not retry -- and re-log -- every tick.
+        ``force=True`` bypasses the backoff wait for a manual retry.
+        """
+        app_client_id = getattr(self.main_app, 'client_id', None) \
+            if self.main_app else None
+        if self.is_connected and app_client_id \
+                and app_client_id == self.client_id:
+            return True
+        if (not force and app_client_id is not None
+                and app_client_id == self._client_init_attempted_id
+                and time.time() < self._client_init_next_retry_at):
+            return False
         try:
             if not self.main_app:
-                print("⚠️  No main app instance available")
-                return False
+                self._log_client_init_once(
+                    None, "no_main_app",
+                    "⚠️  No main app instance available")
+                return self._client_init_failed(None)
 
             # Get client ID from main app
-            app_client_id = getattr(self.main_app, 'client_id', None)
             if not app_client_id:
-                print("⚠️  No client ID found in main app")
-                return False
+                self._log_client_init_once(
+                    None, "no_client_id",
+                    "⚠️  No client ID found in main app")
+                return self._client_init_failed(None)
 
             # Generate or retrieve client key
             client_key = self._get_or_generate_client_key(app_client_id)
@@ -89,9 +139,11 @@ class POBWConsensusIntegration:
                 # No measured speed exists: do NOT connect with invented
                 # speeds (the old code connected on random 20-100 Mbps and
                 # recorded a "contribution" from it). Report no data.
-                print("⚠️  PoBW: no measured speed from the speed ring -- "
-                      "not connecting (no invented speeds)")
-                return False
+                self._log_client_init_once(
+                    app_client_id, "no_measured_speed",
+                    "⚠️  PoBW: no measured speed from the speed ring -- "
+                    "not connecting (no invented speeds)")
+                return self._client_init_failed(app_client_id)
 
             # Connect to POBW system
             success = self.pobw_system.connect_clean_client(
@@ -106,6 +158,13 @@ class POBWConsensusIntegration:
                 self.client_id = app_client_id
                 self.client_key = client_key
                 self.is_connected = True
+                # Success clears the retry state for the next client id.
+                self._client_init_attempted_id = None
+                self._client_init_next_retry_at = 0.0
+                self._client_init_backoff = CLIENT_INIT_RETRY_INITIAL
+                self._client_init_logged = {
+                    k for k in self._client_init_logged
+                    if k[0] != app_client_id}
 
                 print(f"✅ Client initialized: {app_client_id}")
                 print(f"   Download: {download_speed_kbps:.1f} kbps (measured)")
@@ -114,18 +173,29 @@ class POBWConsensusIntegration:
 
                 return True
             else:
-                print(f"❌ Failed to connect client: {app_client_id}")
-                return False
+                self._log_client_init_once(
+                    app_client_id, "connect_failed",
+                    f"❌ Failed to connect client: {app_client_id}")
+                return self._client_init_failed(app_client_id)
 
         except Exception as e:
-            print(f"❌ Error initializing client: {e}")
-            return False
+            self._log_client_init_once(
+                app_client_id, "exception:%s" % type(e).__name__,
+                f"❌ Error initializing client: {e}")
+            return self._client_init_failed(app_client_id)
 
     def _get_or_generate_client_key(self, client_id: str) -> str:
         """Get or generate secure client key for authentication"""
         try:
             # Try to load existing key from settings
-            settings_file = os.path.join(os.path.dirname(__file__), "pobw_client_keys.json")
+            from gatorrent_common import STATE_HOME as _SH
+            settings_file = str(_SH / "pobw_client_keys.json")
+            _legacy = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pobw_client_keys.json")
+            if not os.path.exists(settings_file) and os.path.exists(_legacy):
+                try:
+                    os.replace(_legacy, settings_file)
+                except OSError:
+                    pass
 
             keys_data = {}
             if os.path.exists(settings_file):
@@ -282,11 +352,20 @@ class POBWConsensusIntegration:
             if self.client_id in self.pobw_system.online_clients:
                 client = self.pobw_system.online_clients[self.client_id]
 
-                # Simulate realistic bandwidth usage
-                estimated_download_time = max(1.0, file_size_mb / (client.total_download_speed_kbps / 1024))
+                # Simulate realistic bandwidth usage.  The step count
+                # is capped: a huge file / tiny speed must not turn
+                # this into an unbounded loop.
+                if client.total_download_speed_kbps > 0:
+                    estimated_download_time = max(
+                        1.0, file_size_mb
+                        / (client.total_download_speed_kbps / 1024))
+                else:
+                    estimated_download_time = 1.0
+                steps = min(int(estimated_download_time),
+                            MAX_EGGING_CONTRIBUTION_STEPS)
                 bandwidth_per_second = client.total_download_speed_kbps * 0.7  # 70% utilization
 
-                for _ in range(int(estimated_download_time)):
+                for _ in range(steps):
                     self.pobw_system.record_clean_bandwidth_contribution(
                         self.client_id, file_id, bandwidth_per_second
                     )
@@ -407,9 +486,11 @@ class POBWConsensusIntegration:
     def _integration_loop(self):
         """Main integration loop for updating main app with consensus data and browser stats"""
         last_browser_update = 0
-        browser_update_interval = 3  # Update browser stats every 3 seconds
+        browser_update_interval = 30
+        error_backoff = 10.0
 
         while self.running:
+            delay = 10.0
             try:
                 current_time = time.time()
 
@@ -424,18 +505,32 @@ class POBWConsensusIntegration:
                     self.update_browser_stats()
                     last_browser_update = current_time
 
-                # Initialize client if not connected but main app has client ID
+                # Initialize client if not connected but main app has
+                # client ID.  The attempted id is remembered and a
+                # failed init is only retried after its backoff, with
+                # the attempt logged once per id (not every 10 s).
                 if not self.is_connected and self.main_app:
                     app_client_id = getattr(self.main_app, 'client_id', None)
                     if app_client_id and app_client_id != self.client_id:
-                        print(f"🔄 Attempting to initialize POBW client: {app_client_id}")
-                        self.initialize_client_from_app()
+                        due = (app_client_id
+                               != self._client_init_attempted_id
+                               or current_time
+                               >= self._client_init_next_retry_at)
+                        if due:
+                            self._log_client_init_once(
+                                app_client_id, "attempt",
+                                f"🔄 Attempting to initialize POBW "
+                                f"client: {app_client_id}")
+                            self.initialize_client_from_app()
 
-                time.sleep(2)  # Check every 2 seconds for responsive eggflow updates
-
+                error_backoff = 10.0
             except Exception as e:
                 print(f"❌ Integration loop error: {e}")
-                time.sleep(10)  # Wait longer on error
+                delay = error_backoff
+                error_backoff = min(error_backoff * 2, 300.0)
+            finally:
+                if self.running:
+                    time.sleep(delay)
 
     def stop_integration(self):
         """Stop the POBW consensus integration"""

@@ -63,11 +63,17 @@ def save_secret_json(path, data):
     Returns True on success, False on failure.
     """
     path = str(path)
-    tmp = path + ".tmp"
+    import secrets as _secrets
+    tmp = path + "." + _secrets.token_hex(6) + ".tmp"
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
+        # 0600 from creation, O_EXCL: no world-readable window and
+        # no pre-planted symlink can redirect the secret write.
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                     SECRET_FILE_MODE)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
-        os.chmod(tmp, SECRET_FILE_MODE)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, path)
         try:
             os.chmod(path, SECRET_FILE_MODE)
@@ -201,3 +207,194 @@ class TripleBuffer:
     def gen(self):
         with self._lock:
             return self._gen
+
+
+# ---------------------------------------------------------------------------
+# Bounded histories / backoff / shared resource / single-instance lock
+# (2026-12-12 remaining-bounds pass: every append-only history, retry loop,
+# and per-worker heavyweight resource gets an explicit ceiling here so the
+# call sites stay one line and the policy is testable without Qt.)
+# ---------------------------------------------------------------------------
+
+def bounded_append(history, item, cap):
+    """Append ``item`` keeping only the newest ``cap`` entries.
+
+    Histories are diagnostics/recent-activity, never the ledger of
+    record, so dropping the oldest is the correct bound. ``cap`` must
+    be positive; a hostile/zero cap is a programming error, not a
+    silent unbounded list. Returns the history for chaining.
+    """
+    if cap <= 0:
+        raise ValueError("history cap must be positive")
+    history.append(item)
+    if len(history) > cap:
+        del history[:-cap]
+    return history
+
+
+def bounded_extend(history, items, cap):
+    """Extend ``history`` keeping only the newest ``cap`` entries."""
+    if cap <= 0:
+        raise ValueError("history cap must be positive")
+    history.extend(items)
+    if len(history) > cap:
+        del history[:-cap]
+    return history
+
+
+def next_backoff_seconds(failures, base=60.0, cap=1800.0):
+    """Exponential retry delay: base, 2*base, 4*base, ... capped.
+
+    ``failures`` is the consecutive-failure count (>=1 for the first
+    retry). Non-positive/garbage counts clamp to the first step, and
+    the exponent is clamped so a huge count cannot overflow.
+    """
+    try:
+        n = int(failures)
+    except (TypeError, ValueError):
+        n = 1
+    n = max(1, min(n, 32))
+    return min(float(cap), float(base) * (2.0 ** (n - 1)))
+
+
+class SharedResource:
+    """One heavyweight resource shared by many owners, refcounted.
+
+    The libtorrent session is the motivating case: one session (one
+    listen socket, one hashing pool, one connection budget) serves
+    every TorrentWorker instead of one session per torrent. The
+    resource is created lazily by ``factory`` on first acquire and
+    dropped (``close()`` called when present) when the last owner
+    releases. Acquire/release are thread-safe; release is idempotent
+    per acquire only if the caller tracks it -- ``release`` returns
+    False instead of going negative when over-released.
+    """
+
+    def __init__(self, factory, name="shared"):
+        self._factory = factory
+        self.name = name
+        self._lock = threading.Lock()
+        self._resource = None
+        self._refs = 0
+
+    def acquire(self):
+        with self._lock:
+            if self._resource is None:
+                self._resource = self._factory()
+            self._refs += 1
+            return self._resource
+
+    def release(self):
+        resource = None
+        with self._lock:
+            if self._refs <= 0:
+                return False
+            self._refs -= 1
+            if self._refs == 0:
+                resource, self._resource = self._resource, None
+        if resource is not None:
+            close = getattr(resource, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+        return True
+
+    @property
+    def refs(self):
+        with self._lock:
+            return self._refs
+
+    @property
+    def active(self):
+        with self._lock:
+            return self._resource is not None
+
+
+class SingleInstanceLock:
+    """OS file lock so a second Gatorrent cannot fight the first over
+    config, the libtorrent listen port, and the pool identity.
+
+    The lock is held by the open file description, so a crash or
+    kill releases it automatically -- there is no stale-lock file to
+    clean up and no PID-liveness guessing. A symlinked lock path is
+    refused (a planted symlink must not redirect the lock/write).
+    """
+
+    def __init__(self, path=None):
+        self.path = str(path) if path else str(STATE_HOME / "gatorrent.lock")
+        self._fd = None
+
+    def acquire(self):
+        """True if this process now holds the lock, False if another
+        live process holds it. Raises OSError on real IO failure."""
+        if self._fd is not None:
+            return True
+        parent = os.path.dirname(self.path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        if os.path.islink(self.path):
+            raise OSError("refusing symlinked single-instance lock: %s"
+                          % self.path)
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                except OSError:
+                    os.close(fd)
+                    return False
+            else:
+                import fcntl
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    os.close(fd)
+                    return False
+            # Record the owner pid for diagnostics (bounded, one line).
+            os.ftruncate(fd, 0)
+            os.write(fd, ("%d\n" % os.getpid()).encode())
+            os.fsync(fd)
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        self._fd = fd
+        return True
+
+    def release(self):
+        fd, self._fd = self._fd, None
+        if fd is None:
+            return
+        try:
+            if os.name == "nt":
+                import msvcrt
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+            else:
+                import fcntl
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+        finally:
+            os.close(fd)
+
+    @property
+    def held(self):
+        return self._fd is not None
+
+    def __enter__(self):
+        if not self.acquire():
+            raise OSError("another Gatorrent instance holds %s" % self.path)
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+        return False

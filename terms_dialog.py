@@ -31,7 +31,7 @@ def has_accepted_terms():
     try:
         with open(TERMS_ACCEPTANCE_FILE, 'r') as f:
             data = json.load(f)
-            return data.get('accepted', False) and data.get('version', 0) >= 1
+            return data.get('accepted', False) and data.get('version', 0) >= 3
     except Exception:
         return False
 
@@ -41,7 +41,7 @@ def save_terms_acceptance():
         ensure_data_dir()
         data = {
             'accepted': True,
-            'version': 1,
+            'version': 3,
             'timestamp': QtCore.QDateTime.currentDateTime().toString(QtCore.Qt.ISODate)
         }
         with open(TERMS_ACCEPTANCE_FILE, 'w') as f:
@@ -130,9 +130,14 @@ INTELLECTUAL PROPERTY
 • You may not reverse engineer, decompile, or disassemble this software
 • All trademarks and copyrights remain the property of their respective owners
 
+POOL FEEDING (PLEASE READ)
+• There is no central server: Gatorrent users' live pooled connections are the service. Each client links into the pool of connectivity and has a simple contributional status (stopped, offline, linked for live presence alone, or contributing when verified transfer adds on top of presence). Nobody online means nobody is detected. The owner does not run Gatorrent and no owner address, port, or direct owner connection exists.
+• While you are downloading or using Gatorrent, your client feeds the pool automatically, with a tiny constant live-connection flow (about 0.111111 Mbps; stream actually taken is 0.002222 Mbps per linked client at the fixed 2% siphon, plus 2% of measured transfer), while download/seeding transfer connections may stack only up to 5 Mbps total (cap, not take), and your live presence itself feeds egging/siphon within bounded daily tiers even when you are not downloading. There is no separate seeding opt-in step: feeding the pool is part of using Gatorrent.
+• Peers your client feeds can see your public IP address and listening port and connect directly to you. First contact uses a minimal bootstrap (a discovery phone book and a static seed bundle) which sees your IP address; it holds no content, accounts, or credit, is not the service, and ordinary pool use does not contact it.
+• In Settings you can lower the pool cap or stop pool feeding. Lowering the cap lowers transfer flow and presence credit together. With feeding stopped you are unlinked (no socket, announcement, credit, or detection) and earn no presence or transfer credit.
+
 DATA AND PRIVACY
 • This software may log usage data for debugging purposes
-• No personal information is transmitted without your explicit consent
 • Downloaded content is stored locally on your device
 
 THIRD-PARTY SERVICES

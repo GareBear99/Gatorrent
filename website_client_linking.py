@@ -274,6 +274,7 @@ class WebsiteClientLinking:
         )
         
         self.collection_records.append(collection_record)
+        del self.collection_records[:-1000]  # bounded history: newest 1000 kept
         
         # Update client status
         client_status.pending_collections["crocs"] -= collection_request["crocs"]

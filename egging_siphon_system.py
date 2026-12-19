@@ -7,6 +7,7 @@ with percentage-based distribution and speed caps
 
 import time
 import json
+import math
 import threading
 import os
 import psutil
@@ -39,11 +40,23 @@ class EggingSiphonManager:
         self.config_file = str(STATE_HOME / "egging_siphon_config.json")
         self.config = self.load_config()
         
-        # Siphon settings
-        self.siphon_percentage = 2.0  # Default 2% allocation
-        self.max_upload_speed = 5.0   # 5 Mbps upload cap
-        self.max_download_speed = 5.0 # 5 Mbps download cap
-        self.max_seeding_speed = 5.0  # 5 Mbps seeding cap (in KBps internally)
+        # Siphon settings come from the saved config, bounded by
+        # Gary's fixed model: 2% siphon, 5 Mbps cap (cap, not take).
+        cfg = self.config if isinstance(self.config, dict) else {}
+        self.siphon_percentage = max(0.0, min(2.0, float(
+            cfg.get("siphon_percentage", 2.0))))
+        self.max_upload_speed = max(0.1, min(5.0, float(
+            cfg.get("max_upload_speed", 5.0))))
+        self.max_download_speed = max(0.1, min(5.0, float(
+            cfg.get("max_download_speed", 5.0))))
+        self.max_seeding_speed = max(0.1, min(5.0, float(
+            cfg.get("max_seeding_speed", 5.0))))
+        stats0 = cfg.get("statistics", {}) if isinstance(
+            cfg.get("statistics"), dict) else {}
+        self._lifetime_eggs_fed = float(stats0.get("total_eggs_fed", 0))
+        self._lifetime_bandwidth = float(
+            stats0.get("total_bandwidth_contributed", 0.0))
+        self._session_count = int(stats0.get("session_count", 0)) + 1
         
         # Active downloads and siphons
         self.active_downloads = {}    # download_id -> download_info
@@ -203,9 +216,11 @@ class EggingSiphonManager:
                 "max_seeding_speed": self.max_seeding_speed,
                 "auto_adjust_enabled": True,
                 "statistics": {
-                    "total_eggs_fed": self.total_eggs_fed,
-                    "total_bandwidth_contributed": self.total_bandwidth_contributed,
-                    "session_count": self.config.get("statistics", {}).get("session_count", 0) + 1
+                    # Lifetime = stored base + this session's delta;
+                    # saving never resets totals or recounts sessions.
+                    "total_eggs_fed": self._lifetime_eggs_fed + self.total_eggs_fed,
+                    "total_bandwidth_contributed": self._lifetime_bandwidth + self.total_bandwidth_contributed,
+                    "session_count": self._session_count
                 },
                 "last_updated": time.time()
             }
@@ -223,9 +238,9 @@ class EggingSiphonManager:
     
     def set_speed_caps(self, upload_mbps: float, download_mbps: float, seeding_mbps: float):
         """Set speed caps for different types of siphoning"""
-        self.max_upload_speed = max(0.1, min(upload_mbps, 10.0))      # Max 10 Mbps
-        self.max_download_speed = max(0.1, min(download_mbps, 10.0))  # Max 10 Mbps  
-        self.max_seeding_speed = max(0.1, min(seeding_mbps, 10.0))    # Max 10 Mbps
+        self.max_upload_speed = max(0.1, min(upload_mbps, 5.0))       # Gary cap: 5 Mbps
+        self.max_download_speed = max(0.1, min(download_mbps, 5.0))   # Gary cap: 5 Mbps  
+        self.max_seeding_speed = max(0.1, min(seeding_mbps, 5.0))     # Gary cap: 5 Mbps
         
         print(f"🚀 Speed caps updated: {self.max_upload_speed}/{self.max_download_speed}/{self.max_seeding_speed} Mbps")
         self.save_config()
@@ -479,8 +494,21 @@ class EggingSiphonManager:
             return
 
         siphon_info = self.active_siphons[siphon_id]
-        siphon_info["bandwidth_contributed"] += bandwidth_used_mb
         current_time = time.time()
+
+        # Waste audit: an idle cycle (bandwidth <= 0 or non-finite)
+        # records NOTHING -- no luck add_contribution, no egg/DINO/CROC
+        # accrual, no totals change. The monitoring loop calls this
+        # every cycle for every siphon, so zero cycles used to append a
+        # zero luck record and trigger a luck save each time. Only the
+        # cycle clock advances, so a later real cycle is credited for
+        # its own interval, not the whole idle stretch; last_activity
+        # is deliberately NOT refreshed (expiry must still fire).
+        if not (math.isfinite(bandwidth_used_mb) and bandwidth_used_mb > 0):
+            siphon_info["last_update"] = current_time
+            return
+
+        siphon_info["bandwidth_contributed"] += bandwidth_used_mb
         # Per-siphon duration: time since THIS siphon last reported.
         duration_seconds = current_time - siphon_info.get("last_update", current_time)
         siphon_info["last_update"] = current_time
@@ -496,8 +524,12 @@ class EggingSiphonManager:
         if bandwidth_used_mb > 0:
             siphon_info["last_activity"] = current_time
 
-        # Track contribution for luck system (like mining pool shares)
-        if self.luck_system and hasattr(self, 'client_id'):
+        # Track contribution for luck system (like mining pool shares).
+        # bandwidth_used_mb > 0 is already guaranteed by the idle-cycle
+        # gate above; stated again so the per-cycle rule is explicit:
+        # add_contribution only when this cycle moved bandwidth.
+        if (bandwidth_used_mb > 0 and self.luck_system
+                and hasattr(self, 'client_id')):
             if duration_seconds > 0:
                 # Megabits moved / seconds = Mbps (seconds, not hours).
                 bandwidth_mbps = (bandwidth_used_mb * 8) / duration_seconds
@@ -524,20 +556,32 @@ class EggingSiphonManager:
         # real megabytes this cycle moved.
         siphon_type = siphon_info.get("type")
         if siphon_type == "seeding":
+            # One award path only; the old second continuous path
+            # double-counted the same megabytes at a second rate.
             self._award_dino_for_seeding(siphon_id, bandwidth_used_mb)
-            self._process_continuous_dino_egging(siphon_id, bandwidth_used_mb)
         elif siphon_type in ("download", "url_download"):
             self._process_continuous_croc_egging(siphon_id, bandwidth_used_mb)
 
         self.total_bandwidth_contributed += bandwidth_used_mb
     
     def _generate_eggs_from_contribution(self, siphon_id: str, bandwidth_mb: float):
-        """Egg generation disabled - no processing"""
-        return
-    
+        """Accrue eggs at the ledger rate: 1 egg per 10 MB siphoned.
+
+        bandwidth_mb here is already siphoned megabytes, so eggs are
+        bandwidth_mb * 0.1, matching earning_ledger.EGG_PER_SIPHONED_MB.
+        """
+        if bandwidth_mb <= 0:
+            return 0.0
+        eggs = bandwidth_mb * 0.1
+        self.total_eggs_earned = getattr(self, "total_eggs_earned", 0.0) + eggs
+        info = self.active_siphons.get(siphon_id)
+        if info is not None:
+            info["eggs_earned"] = info.get("eggs_earned", 0.0) + eggs
+        return eggs
+
     def _track_egg_lifecycle(self, siphon_id: str, bandwidth_mb: float):
-        """Egg tracking disabled - no processing"""
-        return
+        """Lifecycle is the accrual above; no separate hidden state."""
+        return self._generate_eggs_from_contribution(siphon_id, bandwidth_mb)
     
     def _award_dino_for_seeding(self, siphon_id: str, bandwidth_mb: float) -> float:
         """Award DINO tokens for seeding bandwidth contribution"""
@@ -548,7 +592,7 @@ class EggingSiphonManager:
             
             # DINO earning rate: 0.01 DINO per MB contributed through seeding
             # This represents helping complete torrent downloads for others
-            base_dino_rate = 0.01  # DINO per MB
+            base_dino_rate = 0.001  # DINO per siphoned MB (earning_ledger rate)
             
             # Apply multipliers for better seeding performance
             multiplier = 1.0
@@ -556,20 +600,20 @@ class EggingSiphonManager:
             # Speed bonus: Higher upload speeds get better rates
             siphon_speed = siphon_info.get("siphon_speed", 0.0)
             if siphon_speed >= 5.0:  # 5+ Mbps
-                multiplier *= 1.5
+                pass  # no invented multiplier; ledger rate only
             elif siphon_speed >= 2.0:  # 2+ Mbps
-                multiplier *= 1.2
+                pass  # no invented multiplier; ledger rate only
             
             # Premium user bonus
             if getattr(self, 'is_premium', False):
-                multiplier *= 2.0
+                pass  # no invented multiplier; ledger rate only
             
             # VPS siphon bonus (if connected to VPS)
             if self.vps_integration and hasattr(self.vps_integration, 'vps_siphon_percentage'):
                 vps_percentage = self.vps_integration.vps_siphon_percentage
                 if vps_percentage > 0:
                     vps_bonus = 1.0 + (vps_percentage / 2.0)  # Up to 2x bonus for 2% VPS siphon
-                    multiplier *= vps_bonus
+                    pass  # no invented multiplier; ledger rate only
             
             # Calculate final DINO reward
             dino_earned = bandwidth_mb * base_dino_rate * multiplier
@@ -592,47 +636,6 @@ class EggingSiphonManager:
             print(f"❌ Error awarding DINO for seeding: {e}")
             return 0.0
     
-    def _process_continuous_dino_egging(self, siphon_id: str, bandwidth_mb: float) -> float:
-        """Process continuous DINO token earning during seeding siphoning"""
-        try:
-            siphon_info = self.active_siphons.get(siphon_id)
-            if not siphon_info or siphon_info["type"] != "seeding":
-                return 0.0
-            
-            # Continuous DINO earning rate: 0.005 DINO per MB siphoned during seeding
-            base_dino_rate = 0.005  # DINO per MB
-            
-            # Apply continuous multipliers
-            multiplier = 1.0
-            
-            # Siphon speed bonus
-            siphon_speed = siphon_info.get("siphon_speed", 0.0)
-            if siphon_speed >= 2.0:
-                multiplier *= (1.0 + (siphon_speed / 10.0))  # Up to 2.5x for high speed siphoning
-            
-            # Premium user bonus
-            if getattr(self, 'is_premium', False):
-                multiplier *= 1.5
-            
-            # Calculate DINO earned for this contribution
-            dino_earned = bandwidth_mb * base_dino_rate * multiplier
-            
-            # Track in siphon info
-            if "dino_earned" not in siphon_info:
-                siphon_info["dino_earned"] = 0.0
-            siphon_info["dino_earned"] += dino_earned
-            
-            # Update total DINO tracking
-            if not hasattr(self, 'total_dino_earned'):
-                self.total_dino_earned = 0.0
-            self.total_dino_earned += dino_earned
-            
-            return dino_earned
-            
-        except Exception as e:
-            print(f"❌ Error processing continuous DINO egging: {e}")
-            return 0.0
-    
     def _process_continuous_croc_egging(self, siphon_id: str, bandwidth_mb: float) -> float:
         """Process continuous CROC token earning during download siphoning"""
         try:
@@ -641,7 +644,7 @@ class EggingSiphonManager:
                 return 0.0
             
             # Continuous CROC earning rate: 0.003 CROC per MB siphoned during downloads
-            base_croc_rate = 0.003  # CROC per MB
+            base_croc_rate = 0.01  # CROC per siphoned MB (earning_ledger rate)
             
             # Apply continuous multipliers
             multiplier = 1.0
@@ -650,16 +653,16 @@ class EggingSiphonManager:
             if siphon_info["type"] == "url_download":
                 platform = siphon_info.get("platform", "unknown")
                 if platform in ["youtube", "soundcloud", "spotify"]:
-                    multiplier *= 1.3  # Media platforms get bonus
+                    pass  # no invented multiplier; ledger rate only
             
             # Siphon speed bonus
             siphon_speed = siphon_info.get("siphon_speed", 0.0)
             if siphon_speed >= 1.0:
-                multiplier *= (1.0 + (siphon_speed / 20.0))  # Up to 2x for high speed siphoning
+                pass  # no invented multiplier; ledger rate only
             
             # Premium user bonus
             if getattr(self, 'is_premium', False):
-                multiplier *= 1.5
+                pass  # no invented multiplier; ledger rate only
             
             # Calculate CROC earned for this contribution
             croc_earned = bandwidth_mb * base_croc_rate * multiplier
@@ -694,12 +697,22 @@ class EggingSiphonManager:
         latest = self.speed_ring.latest()
         if latest is None:
             return
+        # A stale snapshot is no data: siphons must not keep earning
+        # at the last measured speed after the poller stops.
+        stale = latest.age_seconds() > 10.0
         if siphon_info.get("type") == "seeding":
-            base_speed = latest.upload_mbps
+            total_speed = 0.0 if stale else latest.upload_mbps
             cap = self.max_seeding_speed
+            peers = sum(1 for v in self.active_siphons.values()
+                        if v.get("type") == "seeding") or 1
         else:
-            base_speed = latest.download_mbps
+            total_speed = 0.0 if stale else latest.download_mbps
             cap = self.max_download_speed
+            peers = sum(1 for v in self.active_siphons.values()
+                        if v.get("type") != "seeding") or 1
+        # The ring measures the whole connection; split it across
+        # concurrent siphons instead of crediting each with the total.
+        base_speed = total_speed / peers
         old_siphon_speed = siphon_info.get("siphon_speed", 0.0)
         siphon_info["base_speed"] = base_speed
         new_siphon_speed = min(
@@ -736,7 +749,7 @@ class EggingSiphonManager:
                 # S6: publish the latest status snapshot for UI readers.
                 self.status_buffer.publish(self._build_siphon_status())
 
-                time.sleep(5)  # Monitor every 5 seconds
+                time.sleep(5 if self.active_siphons else 30)  # idle: no busy monitoring
                 
             except Exception as e:
                 print(f"❌ Siphon monitoring error: {e}")
@@ -759,7 +772,10 @@ class EggingSiphonManager:
         cycle_contribution = megabytes_from_mbps_seconds(
             siphon_speed_mbps, time_delta)
 
-        # Update siphon progress
+        # Update siphon progress. A zero cycle still goes through so
+        # last_update advances (no idle-stretch over-credit later), but
+        # update_siphon_progress records no luck contribution (or any
+        # accrual) unless cycle_contribution > 0.
         self.update_siphon_progress(siphon_info["siphon_id"], cycle_contribution)
     
     def _cleanup_expired_siphons(self, current_time: float):

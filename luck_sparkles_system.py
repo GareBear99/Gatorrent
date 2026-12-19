@@ -6,6 +6,7 @@ Implements contribution-based probability system for egg selection, similar to c
 
 import time
 import json
+import math
 import os
 import uuid
 from typing import Dict, List, Optional, Tuple
@@ -47,7 +48,17 @@ class LuckStats:
 
 class LuckSparklesSystem:
     """Manages luck accumulation based on contribution percentages"""
-    
+
+    # Waste audit bounds. Contributions arrive per siphon cycle (every
+    # ~5 s), so unbounded clients/history and a full-file rewrite per
+    # contribution were the waste. Totals live in LuckStats; history is
+    # only a recent log, so 100 records/client is plenty. Saves are
+    # batched: at most one write per SAVE_MIN_INTERVAL_SECONDS, however
+    # many contributions land in the window (flush()/shutdown() force).
+    MAX_CLIENTS = 512
+    MAX_HISTORY_PER_CLIENT = 100
+    SAVE_MIN_INTERVAL_SECONDS = 60.0
+
     def __init__(self, data_file: str = "luck_sparkles_data.json"):
         # Single state home: a relative data_file resolves under
         # ~/.eerie_torrenter/ instead of forking state by launch dir.
@@ -65,10 +76,16 @@ class LuckSparklesSystem:
         # {client_id, luck_percentage, sparkles, weight, pool stats}.
         # add_contribution() is the single writer; UI readers take `latest`.
         self.snapshot_buffer = TripleBuffer()
-        # S6: single-writer thread for the (large) luck data file. Saves are
-        # requested via a bounded queue and coalesced to at most one write
-        # per drain batch, atomic tmp+rename -- no more full rewrites per
-        # contribution.
+        # S6: single-writer thread for the (large) luck data file. Saves
+        # are requested via a bounded queue, coalesced at the producer
+        # (one pending request max) and batched by the writer to at most
+        # one atomic tmp+rename write per save_min_interval_seconds --
+        # no more full rewrites per contribution. Instance attribute so
+        # tests can shorten the window; production value is the class
+        # constant (>= 60 s).
+        self.save_min_interval_seconds = self.SAVE_MIN_INTERVAL_SECONDS
+        self._save_pending = False
+        self._save_pending_lock = threading.Lock()
         self._save_queue = BoundedQueue(1024, "luck_saves")
         self._save_stop = threading.Event()
         self._save_thread = threading.Thread(
@@ -101,9 +118,24 @@ class LuckSparklesSystem:
                     last_updated=stats_data.get('last_updated', time.time())
                 )
             
-            # Load contribution history
+            # Waste audit: enforce the caps on load too, so a bloated
+            # legacy file shrinks on the next save instead of being
+            # carried (and rewritten) forever. Keep the most recently
+            # updated clients; drop zero-bandwidth history records
+            # (add_contribution no longer creates them).
+            if len(self.clients) > self.MAX_CLIENTS:
+                keep = sorted(
+                    self.clients.values(),
+                    key=lambda s: (s.last_updated,
+                                   s.total_contribution_weight),
+                    reverse=True)[:self.MAX_CLIENTS]
+                self.clients = {s.client_id: s for s in keep}
+
+            # Load contribution history (known clients only, capped)
             for client_id, history_data in data.get('contribution_history', {}).items():
-                self.contribution_history[client_id] = [
+                if client_id not in self.clients:
+                    continue
+                records = [
                     ContributionRecord(
                         timestamp=record.get('timestamp', 0.0),
                         bandwidth_contributed_mbps=record.get('bandwidth_contributed_mbps', 0.0),
@@ -112,9 +144,16 @@ class LuckSparklesSystem:
                         contribution_weight=record.get('contribution_weight', 0.0)
                     )
                     for record in history_data
+                    if record.get('bandwidth_contributed_mbps', 0.0) > 0
+                    and record.get('duration_seconds', 0.0) > 0
                 ]
-            
-            self.total_pool_weight = data.get('total_pool_weight', 0.0)
+                self.contribution_history[client_id] = \
+                    records[-self.MAX_HISTORY_PER_CLIENT:]
+
+            # Pool weight is derived from the clients actually kept, so
+            # capping/eviction can never leave it counting ghosts.
+            self.total_pool_weight = sum(
+                s.total_contribution_weight for s in self.clients.values())
             
             # Data loaded silently
             
@@ -122,20 +161,33 @@ class LuckSparklesSystem:
             logger.error(f"❌ Failed to load luck data: {e}")
     
     def save_data(self):
-        """Request a durable save of luck data (S6).
+        """Request a batched save of luck data (S6 + waste audit).
 
-        Public API unchanged (returns True/False). The write itself happens
-        on the single writer thread, coalesced with other pending saves and
-        atomic (tmp+rename). A full queue refuses and counts.
+        Public API unchanged (returns True/False). Requests coalesce at
+        the producer: while one save is pending, further calls are
+        absorbed into it instead of queueing (per-cycle contributions
+        used to enqueue -- and trigger -- a full rewrite every ~5 s).
+        The writer writes at most once per save_min_interval_seconds
+        (>= 60 s), atomically (tmp+rename). flush()/shutdown() force an
+        immediate write.
         """
+        with self._save_pending_lock:
+            if self._save_pending:
+                return True  # already covered by the pending batch
+            self._save_pending = True
         if not self._save_queue.put_nowait(("save", None)):
+            with self._save_pending_lock:
+                self._save_pending = False
             logger.error("Luck save queue full; save refused "
                          f"(refused_total={self._save_queue.stats()['refused_total']})")
             return False
         return True
 
     def flush(self, timeout: float = 5.0) -> bool:
-        """Block until all queued saves are written (shutdown/tests)."""
+        """Block until pending saves are written now (shutdown/tests).
+
+        Bypasses the batch window: durability on demand, not per cycle.
+        """
         done = threading.Event()
         if not self._save_queue.put_nowait(("flush", done)):
             return False
@@ -148,48 +200,80 @@ class LuckSparklesSystem:
         self._save_thread.join(timeout=5)
 
     def _save_writer_loop(self):
-        """Single-writer thread: coalesce save requests, write once per batch."""
+        """Single-writer thread: batch saves, one write per window.
+
+        The window is fixed from the first save request in a batch (not
+        sliding), so a steady stream of contributions still gets a
+        write every save_min_interval_seconds and never more. Flush and
+        stop write immediately. Idle blocks on the queue -- no polling
+        wakeups.
+        """
         dirty = False
+        dirty_since = None  # time.monotonic() of first save in batch
         pending_flushes = []
-        while not self._save_stop.is_set():
+        stopping = False
+        while not stopping:
+            if dirty and not pending_flushes:
+                remaining = (dirty_since + self.save_min_interval_seconds
+                             - time.monotonic())
+                if remaining <= 0:
+                    self._write_batched()
+                    dirty = False
+                    dirty_since = None
+                    continue
+                # Wake on the next queue item or at the window's end;
+                # cap the wait so a shortened interval (tests) and a
+                # stop that could not be queued are noticed promptly.
+                wait = min(remaining, 1.0)
+            else:
+                wait = 1.0 if self._save_stop.is_set() else None
             try:
-                item = self._save_queue.get(timeout=0.5)
+                item = self._save_queue.get(timeout=wait)
             except _queue.Empty:
-                item = None
-            if item is not None:
-                kind, payload = item
-                if kind == "save":
+                if self._save_stop.is_set():
+                    stopping = True
+                continue
+            kind, payload = item
+            if kind == "save":
+                if not dirty:
                     dirty = True
-                elif kind == "flush":
-                    pending_flushes.append(payload)
-                elif kind == "stop":
-                    break
-                while True:
-                    try:
-                        extra = self._save_queue.get_nowait()
-                    except _queue.Empty:
-                        break
-                    if extra[0] == "save":
-                        dirty = True
-                    elif extra[0] == "flush":
-                        pending_flushes.append(extra[1])
-                    elif extra[0] == "stop":
-                        self._save_stop.set()
-                        break
-            if dirty:
-                self._write_data()
-                dirty = False
-            for event in pending_flushes:
-                event.set()
-            pending_flushes = []
+                    dirty_since = time.monotonic()
+            elif kind == "flush":
+                pending_flushes.append(payload)
+            elif kind == "stop":
+                stopping = True
+            if pending_flushes or stopping:
+                if dirty:
+                    self._write_batched()
+                    dirty = False
+                    dirty_since = None
+                for event in pending_flushes:
+                    event.set()
+                pending_flushes = []
         if dirty:
-            self._write_data()
+            self._write_batched()
         for event in pending_flushes:
             event.set()
+
+    def _write_batched(self):
+        """Clear the pending flag, then write (writer thread only).
+
+        Clearing first means a contribution landing during the write
+        requests the next batch instead of being silently absorbed by
+        a snapshot that may already have been taken.
+        """
+        with self._save_pending_lock:
+            self._save_pending = False
+        self._write_data()
 
     def _write_data(self):
         """Write luck data to disk atomically (writer thread only)."""
         try:
+            # Snapshot the containers first: contributions mutate them
+            # on other threads while this serializes.
+            clients = list(self.clients.items())
+            histories = [(cid, list(history)) for cid, history
+                         in self.contribution_history.items()]
             data = {
                 'clients': {
                     client_id: {
@@ -202,7 +286,7 @@ class LuckSparklesSystem:
                         'eggs_eligible_for': stats.eggs_eligible_for,
                         'last_updated': stats.last_updated
                     }
-                    for client_id, stats in self.clients.items()
+                    for client_id, stats in clients
                 },
                 'contribution_history': {
                     client_id: [
@@ -215,7 +299,7 @@ class LuckSparklesSystem:
                         }
                         for record in history
                     ]
-                    for client_id, history in self.contribution_history.items()
+                    for client_id, history in histories
                 },
                 'total_pool_weight': self.total_pool_weight,
                 'last_updated': time.time()
@@ -223,7 +307,9 @@ class LuckSparklesSystem:
 
             tmp_file = self.data_file + ".tmp"
             with open(tmp_file, 'w') as f:
-                json.dump(data, f, indent=2)
+                # Compact: indent=2 roughly doubled the bytes written
+                # (and fsynced) on every save for no reader benefit.
+                json.dump(data, f)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp_file, self.data_file)
@@ -231,9 +317,30 @@ class LuckSparklesSystem:
         except Exception as e:
             logger.error(f"❌ Failed to save luck data: {e}")
 
+    def _evict_oldest_client(self):
+        """Evict one client to stay within MAX_CLIENTS.
+
+        Zero-weight clients go first (they contribute nothing to luck),
+        then the least recently updated. The evicted weight leaves the
+        pool so luck percentages stay exact for the clients kept.
+        """
+        if not self.clients:
+            return
+        victim = min(
+            self.clients.values(),
+            key=lambda s: (s.total_contribution_weight > 0,
+                           s.last_updated))
+        self.total_pool_weight = max(
+            0.0, self.total_pool_weight - victim.total_contribution_weight)
+        del self.clients[victim.client_id]
+        self.contribution_history.pop(victim.client_id, None)
+        self._recalculate_luck_percentages()
+
     def register_client(self, client_id: str) -> LuckStats:
-        """Register a new client or get existing stats"""
+        """Register a new client or get existing stats (capped)."""
         if client_id not in self.clients:
+            while len(self.clients) >= self.MAX_CLIENTS:
+                self._evict_oldest_client()
             self.clients[client_id] = LuckStats(
                 client_id=client_id,
                 total_contribution_weight=0.0,
@@ -252,7 +359,22 @@ class LuckSparklesSystem:
     
     def add_contribution(self, client_id: str, bandwidth_mbps: float, 
                         duration_seconds: float, siphon_percentage: float) -> float:
-        """Add a contribution record and calculate luck percentage"""
+        """Add a contribution record and calculate luck percentage.
+
+        Waste audit: a zero/negative/non-finite bandwidth (or duration)
+        contribution is skipped entirely -- no client registration, no
+        history record, no save request. Idle siphon cycles used to
+        append a zero record and trigger a full file rewrite every
+        ~5 s while moving no bandwidth at all. Returns the client's
+        current luck percentage (0.0 if unregistered).
+        """
+        if not (math.isfinite(bandwidth_mbps) and bandwidth_mbps > 0
+                and math.isfinite(duration_seconds)
+                and duration_seconds > 0
+                and math.isfinite(siphon_percentage)):
+            stats = self.clients.get(client_id)
+            return stats.luck_percentage if stats else 0.0
+
         # Ensure client is registered
         stats = self.register_client(client_id)
         
@@ -276,10 +398,11 @@ class LuckSparklesSystem:
             self.contribution_history[client_id] = []
         
         self.contribution_history[client_id].append(record)
-        # C9: contribution history is bounded (newest 1000 per client).
+        # Waste audit: history is bounded (newest
+        # MAX_HISTORY_PER_CLIENT per client; totals are in LuckStats).
         history = self.contribution_history[client_id]
-        if len(history) > 1000:
-            del history[:len(history) - 1000]
+        if len(history) > self.MAX_HISTORY_PER_CLIENT:
+            del history[:len(history) - self.MAX_HISTORY_PER_CLIENT]
 
         # Update client stats
         stats.total_contribution_weight += contribution_weight
@@ -302,7 +425,7 @@ class LuckSparklesSystem:
         # This way the UI shows the actual luck percentage instead of arbitrary sparkles
         stats.sparkles_accumulated = stats.luck_percentage
         
-        # Save data (single writer thread, coalesced -- no full rewrite here)
+        # Request a batched save (>=60 s window, coalesced; flush forces)
         self.save_data()
 
         # S6: publish the latest luck snapshot for UI readers.

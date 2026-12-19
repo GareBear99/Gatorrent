@@ -65,6 +65,13 @@ class DownloadSpeedManager:
         self.economics_engine = None
         self.economics_client_id = None
         self._econ_last_sample = {}  # download_id -> (monotonic, down_bps, up_bps)
+        # Batched economics: the engine does ~5 SQLite connects +
+        # 4 fsync commits per update_bandwidth_metrics call, and this
+        # was called every second per torrent (even at zero rate).
+        # Aggregate bytes/dt in memory, flush every 30 s; earnings
+        # math is rate x dt, so batching changes nothing if dt is
+        # accumulated. download_id -> [dt, up_bytes, down_bytes, since]
+        self._econ_pending = {}
         
     def load_config(self) -> Dict:
         """Load speed management configuration"""
@@ -211,6 +218,8 @@ class DownloadSpeedManager:
             raise ValueError(
                 f"duration_seconds must be positive, got {duration_seconds}")
         self._prune_expired_boosts()
+        if len(self.active_boosts) >= 64:
+            raise ValueError("too many active boosts (64); refusing before any GAT is deducted")
         now = time.time()
         boost = {
             "boost_mbps": boost_mbps,
@@ -282,17 +291,51 @@ class DownloadSpeedManager:
         dt = now - prev[0]
         if dt <= 0 or dt > 3600:
             return
+        if download_bytes_per_sec <= 0 and upload_bytes_per_sec <= 0:
+            return  # idle/seeding-zero: no DB writes for nothing
+        pend = self._econ_pending.setdefault(
+            download_id, [0.0, 0.0, 0.0, now])
+        pend[0] += dt
+        pend[1] += upload_bytes_per_sec * dt
+        pend[2] += download_bytes_per_sec * dt
+        if now - pend[3] < 30.0:
+            return
+        total_dt, up_bytes, down_bytes = pend[0], pend[1], pend[2]
+        del self._econ_pending[download_id]
+        if total_dt <= 0:
+            return
         try:
-            # Rates are MB/s (decimal: bytes/sec / 1e6); byte deltas are bytes.
+            # Average rates over the batch window (MB/s decimal);
+            # byte deltas are exact accumulated bytes.
             self.economics_engine.update_bandwidth_metrics(
                 self.economics_client_id,
-                upload_bytes_per_sec / 1_000_000.0,
-                download_bytes_per_sec / 1_000_000.0,
-                upload_bytes_per_sec * dt,
-                download_bytes_per_sec * dt,
+                (up_bytes / total_dt) / 1_000_000.0,
+                (down_bytes / total_dt) / 1_000_000.0,
+                up_bytes,
+                down_bytes,
+                elapsed_s=total_dt,
             )
         except Exception as e:
             print(f"⚠️ Economy feed failed: {e}")
+
+    def flush_economy(self, download_id: str = None) -> None:
+        """Flush batched economics samples (finish/shutdown)."""
+        if self.economics_engine is None or not self.economics_client_id:
+            return
+        ids = [download_id] if download_id else list(self._econ_pending)
+        for did in ids:
+            pend = self._econ_pending.pop(did, None)
+            if not pend or pend[0] <= 0:
+                continue
+            total_dt, up_bytes, down_bytes = pend[0], pend[1], pend[2]
+            try:
+                self.economics_engine.update_bandwidth_metrics(
+                    self.economics_client_id,
+                    (up_bytes / total_dt) / 1_000_000.0,
+                    (down_bytes / total_dt) / 1_000_000.0,
+                    up_bytes, down_bytes, elapsed_s=total_dt)
+            except Exception as e:
+                print(f"⚠️ Economy flush failed: {e}")
 
     def record_torrent_completion(self, torrent_hash: str, torrent_name: str,
                                   activity_type: str, bytes_transferred: float,
@@ -433,6 +476,7 @@ class DownloadSpeedManager:
         if download_id not in self.active_downloads:
             return None
         
+        self.flush_economy(download_id)
         download_info = self.active_downloads[download_id]
         download_info["end_time"] = time.time()
         download_info["total_duration"] = download_info["end_time"] - download_info["start_time"]

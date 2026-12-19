@@ -2,7 +2,7 @@
 
 """
 Gatorrent Version Information
-© 2024 GareBearEnterprises
+© 2024-2026 GareBearEnterprises
 """
 
 # Version information
@@ -19,11 +19,11 @@ VERSION_FULL = f"V{VERSION} {VERSION_STAGE}" if VERSION_STAGE else f"V{VERSION}"
 APP_NAME = "Gatorrent"
 APP_TITLE = f"{APP_NAME} {VERSION_FULL}"
 COMPANY_NAME = "GareBearEnterprises"
-COPYRIGHT = f"© 2024 {COMPANY_NAME}. All Rights Reserved."
+COPYRIGHT = f"© 2024-2026 {COMPANY_NAME}. All Rights Reserved."
 
 # Build info (can be updated by build scripts)
-BUILD_DATE = "2024-12-08"
-BUILD_NUMBER = "001"
+BUILD_DATE = "2026-12-12"
+BUILD_NUMBER = "002"
 
 def get_version_string():
     """Get formatted version string"""

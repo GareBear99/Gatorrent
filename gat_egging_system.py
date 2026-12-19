@@ -103,6 +103,7 @@ class GATEgg:
                 'contribution': contribution_amount,
                 'timestamp': time.time()
             })
+            del self.hash_contributions[:-1000]  # bounded history
             self.downloads_helped += 1
             self.maturity_level += 0.1 * contribution_amount  # Grow based on contribution
 
@@ -324,6 +325,7 @@ class GATEggingSystem:
         for egg in newly_completed:
             self.active_eggs.remove(egg)
             self.completed_eggs.append(egg)
+            del self.completed_eggs[:-1000]  # bounded history: newest 1000 kept
             self.gat_balance += egg.gat_reward
 
     def crack_egg(self, boost_usage_mbps: float) -> float:
@@ -485,31 +487,31 @@ class GATCoinSystem:
     """GAT Coin cryptocurrency system for rewards"""
 
     def __init__(self):
-        # Start with 1 billion market cap
-        self.target_market_cap = 1_000_000_000.0  # $1 billion USD
-        self.initial_supply = 100_000_000.0  # 100 million tokens
+        # Canonical supplies only. Nothing is deployed and there is no market price.
+        self.target_market_cap = 0.0  # not deployed; no market price
+        self.initial_supply = 10_500_000.0  # canonical GAT supply
         self.total_supply = self.initial_supply
         self.circulation = self.initial_supply
-        self.exchange_rate_usd = self.target_market_cap / self.circulation  # $10 per GAT at launch
+        self.exchange_rate_usd = 0.0  # not deployed; no market price
         self.transaction_history = []
 
-        # DINO token system for seeding rewards - $1 trillion market cap
-        self.dino_target_market_cap = 1_000_000_000_000.0  # $1 trillion USD
-        self.dino_total_supply = 50_000_000.0  # 50 million DINO tokens
+        # DINO: canonical supply, in-platform credit only until deployment.
+        self.dino_target_market_cap = 0.0  # not deployed; no market price
+        self.dino_total_supply = 2_100_000.0  # canonical DINO supply
         self.dino_circulation = self.dino_total_supply
-        self.dino_exchange_rate_usd = self.dino_target_market_cap / self.dino_circulation  # $20,000 per DINO
+        self.dino_exchange_rate_usd = 0.0  # not deployed; no market price
         self.dino_market_cap = self.dino_target_market_cap
 
-        # Governance Token System (GATGOV)
-        self.governance_market_cap = 69_000_000.0  # $69 million USD
-        self.governance_total_supply = 6_900_000.0  # 6.9 million GATGOV tokens
+        # GAT is the governance token (canonical supply above).
+        self.governance_market_cap = 0.0  # GAT is governance; not deployed, no market price
+        self.governance_total_supply = 10_500_000.0  # canonical GAT supply
         self.governance_circulation = self.governance_total_supply
-        self.governance_exchange_rate_usd = self.governance_market_cap / self.governance_circulation  # $10 per GATGOV
-        self.governance_staking_apr = 0.38  # 38% annual returns
+        self.governance_exchange_rate_usd = 0.0  # not deployed; no market price
+        self.governance_staking_apr = 0.0  # no staking return is offered
 
         # Halving mechanics
-        self.gat_max_supply = 1_000_000_000.0  # 1 billion GAT max supply
-        self.dino_max_supply = 100_000_000.0  # 100 million DINO max supply
+        self.gat_max_supply = 10_500_000.0  # canonical GAT supply
+        self.dino_max_supply = 2_100_000.0  # canonical DINO supply
         self.current_halving_epoch = 0
         self.blocks_until_halving = 210_000  # Similar to Bitcoin
         self.reward_multiplier = 1.0  # Starts at 1x, halves each epoch
@@ -529,6 +531,7 @@ class GATCoinSystem:
         }
 
         self.transaction_history.append(transaction)
+        del self.transaction_history[:-1000]  # bounded history: newest 1000 kept
         return transaction['tx_hash']
 
     def transfer_coins(self, from_user: str, to_user: str, amount: float) -> str:
@@ -543,6 +546,7 @@ class GATCoinSystem:
         }
 
         self.transaction_history.append(transaction)
+        del self.transaction_history[:-1000]  # bounded history: newest 1000 kept
         return transaction['tx_hash']
 
     def generate_tx_hash(self, amount: float, recipient: str, reason: str) -> str:

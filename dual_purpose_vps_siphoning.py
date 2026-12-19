@@ -224,6 +224,7 @@ class DualPurposeVPSSiphoning:
         )
         
         self.contributions.append(contribution)
+        del self.contributions[:-1000]  # bounded history: newest 1000 kept
         self._save_contributions()
         
         # Update power allocations
@@ -281,6 +282,7 @@ class DualPurposeVPSSiphoning:
         )
         
         self.vps_allocations.append(allocation)
+        del self.vps_allocations[:-1000]  # bounded history: newest 1000 kept
         self._save_vps_allocations()
         
         logger.info(f"Created power allocation record: {self.total_vps_power_mw:.1f}mW VPS, {self.total_p2p_power_mw:.1f}mW P2P")

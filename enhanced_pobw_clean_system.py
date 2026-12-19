@@ -17,6 +17,8 @@ import os
 import threading
 import random
 import gzip
+import math
+import re
 import shutil
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Tuple, Set
@@ -29,6 +31,21 @@ import logging
 
 # Configure logging to prevent console spam
 logging.basicConfig(level=logging.WARNING, format='%(asctime)s - %(levelname)s - %(message)s')
+
+# Hard bounds (waste/bounds pass): every long-lived collection below is
+# capped and new entries are refused (never silently evicting a live
+# client/ban to make room, except the documented earliest-expiry ban
+# eviction) once its cap is reached, so a flood of distinct client IDs
+# or IPs cannot grow memory/disk without limit.
+MAX_BOARD_CLIENTS = 10000       # board_wide_consensus entries
+MAX_ONLINE_CLIENTS = 1000       # online_clients entries
+MAX_ACTIVE_EGGS = 1000          # active_eggs entries
+MAX_BANNED_CLIENTS = 10000      # banned_clients entries
+MAX_SPEED_ALLOCATIONS = 1000    # egg_speed_allocations entries
+MAX_REQUEST_IP_KEYS = 10000     # client_request_counts keys (per-IP)
+MAX_CLIENT_ID_LEN = 256
+MAX_CLIENT_KEY_LEN = 4096
+MAX_IP_KEY_LEN = 64
 
 @dataclass
 class CleanPOBWClient:
@@ -124,6 +141,14 @@ class EnhancedCleanPOBWSystem:
         self.partition_size_mb = 250         # 250MB per client
         self.client_retention_months = 6     # 6-month retention policy
         self.max_active_downloads_per_client = 5  # Prevent memory bloat
+        # Collection caps (see module constants); instance attrs so tests
+        # and operators can tighten them without editing code.
+        self.max_board_clients = MAX_BOARD_CLIENTS
+        self.max_online_clients = MAX_ONLINE_CLIENTS
+        self.max_active_eggs = MAX_ACTIVE_EGGS
+        self.max_banned_clients = MAX_BANNED_CLIENTS
+        self.max_speed_allocations = MAX_SPEED_ALLOCATIONS
+        self.max_request_ip_keys = MAX_REQUEST_IP_KEYS
 
         # Storage and networking
         # Single state home: a relative storage_dir resolves under
@@ -226,10 +251,122 @@ class EnhancedCleanPOBWSystem:
         print(f"   Clean partitions: {self.partition_size_mb}MB per client")
         print(f"   Memory management: Active downloads limited to {self.max_active_downloads_per_client}")
 
+
+    # ------------------------------------------------------------------
+    # Bounds + partition-path safety helpers
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _valid_client_id(client_id) -> bool:
+        return (isinstance(client_id, str) and bool(client_id)
+                and len(client_id) <= MAX_CLIENT_ID_LEN)
+
+    @staticmethod
+    def _bounded_client_key(client_id) -> str:
+        """Dict key for a client id that cannot be an unbounded string.
+
+        Normal ids are their own key; an over-long/non-string id (only
+        reachable via the abuse path, connect refuses it) maps to its
+        hash, consistently for ban lookup and ban insertion.
+        """
+        if isinstance(client_id, str) and len(client_id) <= MAX_CLIENT_ID_LEN:
+            return client_id
+        return "sha256:" + hashlib.sha256(
+            str(client_id).encode("utf-8", "replace")).hexdigest()
+
+    def _partition_dir_name(self, client_id: str) -> str:
+        """Sanitized + hashed partition directory name for a client id.
+
+        The raw id is never used as a path component: separators, ``..``
+        and other hostile characters are stripped and a hash suffix
+        prevents collisions between ids that sanitize to the same text.
+        """
+        digest = hashlib.sha256(client_id.encode("utf-8")).hexdigest()
+        safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", client_id).strip("._-")[:48]
+        if safe:
+            return f"clean_partition_{safe}-{digest[:16]}"
+        return f"clean_partition_{digest[:32]}"
+
+    def _contained_partition_path(self, path) -> Optional[str]:
+        """Return ``path`` iff it is a partition dir directly inside the
+        storage dir (realpath-contained, not the storage dir itself, not
+        a symlink).  Checked before every create and every rmtree."""
+        if not path or not isinstance(path, str):
+            return None
+        base = os.path.realpath(self.storage_dir)
+        if os.path.islink(path):
+            return None
+        real = os.path.realpath(path)
+        if os.path.dirname(real) != base or real == base:
+            return None
+        if not os.path.basename(real).startswith("clean_partition_"):
+            return None
+        return real
+
+    def _partition_path_for(self, client_id: str) -> Optional[str]:
+        """Contained partition path for ``client_id`` or None to refuse.
+
+        A pre-existing legacy ``clean_partition_<raw id>`` directory is
+        still used (so existing balances/recovery data are not orphaned)
+        only when the raw id is path-safe and that directory passes the
+        containment check; new partitions always get the hashed name.
+        """
+        if not self._valid_client_id(client_id):
+            return None
+        base = os.path.realpath(self.storage_dir)
+        hashed = os.path.join(base, self._partition_dir_name(client_id))
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", client_id) \
+                and ".." not in client_id:
+            legacy = os.path.join(base, f"clean_partition_{client_id}")
+            if os.path.lexists(legacy) and not os.path.lexists(hashed):
+                return self._contained_partition_path(legacy)
+        if os.path.lexists(hashed):
+            return self._contained_partition_path(hashed)
+        # Not created yet: the hashed name is a single safe component
+        # directly under base by construction.
+        return hashed
+
+    def _prune_expired_bans(self, now=None):
+        now = time.time() if now is None else now
+        for key in [k for k, exp in self.banned_clients.items()
+                    if exp <= now]:
+            del self.banned_clients[key]
+
+    def _prune_expired_allocations(self, now=None):
+        now = time.time() if now is None else now
+        for key in [k for k, a in self.egg_speed_allocations.items()
+                    if a.speed_allocation_expires <= now]:
+            del self.egg_speed_allocations[key]
+
+    def _prune_stale_request_ips(self, now=None):
+        """Drop per-IP request keys whose whole window has aged out."""
+        now = time.time() if now is None else now
+        for key in [k for k, ts in self.client_request_counts.items()
+                    if not ts or now - max(ts) >= 60]:
+            del self.client_request_counts[key]
+
+    def _board_room_for(self, client_id: str) -> bool:
+        """True if ``client_id`` is on the board or a new entry fits.
+
+        Expired-retention entries are reclaimed first; a live entry is
+        never evicted to make room for a newcomer.
+        """
+        if client_id in self.board_wide_consensus:
+            return True
+        cap = getattr(self, "max_board_clients", MAX_BOARD_CLIENTS)
+        if len(self.board_wide_consensus) < cap:
+            return True
+        now = time.time()
+        for cid in [c for c, d in self.board_wide_consensus.items()
+                    if now > d.retention_expires
+                    and c not in self.online_clients]:
+            self._remove_expired_client(cid)
+            if len(self.board_wide_consensus) < cap:
+                return True
+        return len(self.board_wide_consensus) < cap
+
     def _initialize_clean_storage(self):
         """Initialize clean storage with partition management"""
-        if not os.path.exists(self.storage_dir):
-            os.makedirs(self.storage_dir)
+        os.makedirs(self.storage_dir, exist_ok=True)
 
         # Create board-wide consensus database
         self.consensus_db = os.path.join(self.storage_dir, "board_wide_consensus.db")
@@ -430,7 +567,7 @@ class EnhancedCleanPOBWSystem:
         # Start Flask server
         self.server_thread = threading.Thread(
             target=lambda: self.flask_app.run(
-                host='0.0.0.0',
+                host='127.0.0.1',  # local stats only; never expose on LAN
                 port=self.server_port,
                 debug=False,
                 use_reloader=False,
@@ -483,8 +620,9 @@ class EnhancedCleanPOBWSystem:
         does not leave a half-written partition that a later start would
         never top up (the partition dir already exists by then).
         """
-        chunk = b'\x00' * (1024 * 1024)  # 1 MB zero block, reused
+        error_backoff = 1.0
         while True:
+            delay = 0.0
             try:
                 path, size_bytes = self._partition_write_queue.get(timeout=0.5)
             except Exception:
@@ -492,19 +630,36 @@ class EnhancedCleanPOBWSystem:
                     break
                 continue
             try:
+                # Only ever write the storage file inside a contained
+                # partition dir, and never past the partition size.
+                partition_dir = self._contained_partition_path(
+                    os.path.dirname(path))
+                if (partition_dir is None
+                        or os.path.basename(path) != "clean_storage.dat"
+                        or os.path.islink(path)):
+                    print(f"❌ Partition pre-allocation refused (path "
+                          f"outside storage): {path}")
+                    continue
+                size_bytes = min(int(size_bytes),
+                                 self.partition_size_mb * 1024 * 1024)
                 current = os.path.getsize(path) if os.path.exists(path) else 0
                 if current >= size_bytes:
+                    error_backoff = 1.0
                     continue
+                # Sparse logical partition: same 250 MB size without
+                # writing/allocating 250 MB of zeros per client.
                 with open(path, 'ab') as f:
-                    remaining = size_bytes - current
-                    while remaining > 0:
-                        block = chunk if remaining >= len(chunk) else chunk[:remaining]
-                        f.write(block)
-                        remaining -= len(block)
+                    f.truncate(size_bytes)
                     f.flush()
                     os.fsync(f.fileno())
+                error_backoff = 1.0
             except Exception as e:
                 print(f"❌ Partition pre-allocation failed for {path}: {e}")
+                delay = error_backoff
+                error_backoff = min(error_backoff * 2, 60.0)
+            finally:
+                if delay:
+                    time.sleep(delay)
 
     def _stop_partition_writer(self):
         """Stop the partition writer thread (drains queued jobs first)."""
@@ -519,9 +674,30 @@ class EnhancedCleanPOBWSystem:
 
         current_time = time.time()
 
-        # Validate client key format
-        if len(client_key) < 16:
-            print(f"❌ Client {client_id}: Invalid client key (too short)")
+        # Validate identity/key shape before touching disk or dicts: an
+        # unbounded or path-hostile client id must never reach a path.
+        if not self._valid_client_id(client_id):
+            print("❌ Client refused: invalid client id")
+            return False
+        if (not isinstance(client_key, str)
+                or len(client_key) < 16
+                or len(client_key) > MAX_CLIENT_KEY_LEN):
+            print(f"❌ Client {client_id}: Invalid client key")
+            return False
+        if not (math.isfinite(download_speed_kbps)
+                and math.isfinite(upload_speed_kbps)
+                and download_speed_kbps >= 0 and upload_speed_kbps >= 0):
+            print(f"❌ Client {client_id}: Invalid speeds")
+            return False
+        # Collection caps, checked before creating a partition so a
+        # refused newcomer costs no disk.  Existing clients reconnect.
+        if (client_id not in self.online_clients
+                and len(self.online_clients)
+                >= getattr(self, "max_online_clients", MAX_ONLINE_CLIENTS)):
+            print(f"❌ Client {client_id}: online client cap reached")
+            return False
+        if not self._board_room_for(client_id):
+            print(f"❌ Client {client_id}: consensus board cap reached")
             return False
 
         # Calculate 0.00178% contribution
@@ -529,10 +705,25 @@ class EnhancedCleanPOBWSystem:
         contributed_upload = upload_speed_kbps * self.contribution_rate
         total_contributed_per_second = contributed_download + contributed_upload
 
-        # Create/validate client partition (250MB)
-        partition_path = os.path.join(self.storage_dir, f"clean_partition_{client_id}")
+        # Create/validate client partition (250MB).  The path is the
+        # sanitized/hashed name, containment-checked before creation.
+        partition_path = self._partition_path_for(client_id)
+        if partition_path is None:
+            print(f"❌ Client {client_id}: partition path refused")
+            return False
+        if os.path.lexists(partition_path) and not os.path.isdir(partition_path):
+            print(f"❌ Client {client_id}: partition path refused")
+            return False
         if not os.path.exists(partition_path):
-            os.makedirs(partition_path)
+            os.makedirs(partition_path, exist_ok=True)
+            if self._contained_partition_path(partition_path) is None:
+                print(f"❌ Client {client_id}: partition path refused")
+                return False
+        # Never write through a symlinked file inside the partition.
+        for _name in ("clean_client_data.db", "clean_storage.dat"):
+            if os.path.islink(os.path.join(partition_path, _name)):
+                print(f"❌ Client {client_id}: partition file is a symlink")
+                return False
 
             # Pre-allocate clean 250MB storage (D5: background writer
             # thread; the client connects immediately, zeros still written).
@@ -721,13 +912,22 @@ class EnhancedCleanPOBWSystem:
 
         current_time = time.time()
 
-        # Search all client partitions for matching recovery phrase
-        storage_partitions = [d for d in os.listdir(self.storage_dir) if d.startswith('clean_partition_')]
+        if not isinstance(recovery_phrase, str) or len(recovery_phrase) > 512:
+            return {'error': 'Recovery phrase not found or invalid'}
+        # Search client partitions for the matching recovery phrase.
+        # The scan is capped and every candidate is containment-checked;
+        # partition names are hashed, so the client id comes from the
+        # recovery row itself, never from the directory name.
+        cap = getattr(self, "max_board_clients", MAX_BOARD_CLIENTS)
+        storage_partitions = [d for d in os.listdir(self.storage_dir)
+                              if d.startswith('clean_partition_')][:cap]
 
         for partition_dir in storage_partitions:
             try:
-                client_id = partition_dir.replace('clean_partition_', '')
-                partition_path = os.path.join(self.storage_dir, partition_dir)
+                partition_path = self._contained_partition_path(
+                    os.path.join(self.storage_dir, partition_dir))
+                if partition_path is None:
+                    continue
                 client_db = os.path.join(partition_path, "clean_client_data.db")
 
                 if os.path.exists(client_db):
@@ -736,16 +936,16 @@ class EnhancedCleanPOBWSystem:
 
                         # Check recovery phrase and get wallet balances
                         cursor.execute('''
-                            SELECT r.recovery_phrase, r.recovery_phrase_expires, r.client_key_backup,
+                            SELECT r.client_id, r.recovery_phrase, r.recovery_phrase_expires, r.client_key_backup,
                                    t.dino_balance, t.croc_balance, t.total_eggs_hatched
                             FROM client_recovery r
                             LEFT JOIN token_balances t ON r.client_id = t.client_id
-                            WHERE r.client_id = ? AND r.recovery_phrase = ?
-                        ''', (client_id, recovery_phrase))
+                            WHERE r.recovery_phrase = ?
+                        ''', (recovery_phrase,))
                         result = cursor.fetchone()
 
                         if result:
-                            stored_phrase, expires, client_key, dino_balance, croc_balance, eggs_hatched = result
+                            client_id, stored_phrase, expires, client_key, dino_balance, croc_balance, eggs_hatched = result
 
                             # Check if phrase hasn't expired (24 hours)
                             if current_time < expires:
@@ -780,9 +980,30 @@ class EnhancedCleanPOBWSystem:
 
         if old_client_id not in self.online_clients:
             return {'error': 'Old client ID not found'}
+        if not self._valid_client_id(new_client_id):
+            return {'error': 'Invalid new client ID'}
+        if new_client_id != old_client_id and (
+                new_client_id in self.online_clients
+                or new_client_id in self.board_wide_consensus):
+            return {'error': 'New client ID already in use'}
 
         current_time = time.time()
         old_client = self.online_clients[old_client_id]
+
+        # Move the partition to the new id's contained path (the old
+        # code string-replaced the id inside the path, which both
+        # allowed traversal and pointed at a directory that did not
+        # exist).  Refuse rather than overwrite an existing partition.
+        old_partition = self._contained_partition_path(old_client.partition_path)
+        new_partition = self._partition_path_for(new_client_id)
+        if old_partition is None or new_partition is None:
+            return {'error': 'Partition path refused'}
+        if new_partition != old_partition:
+            if os.path.lexists(new_partition):
+                return {'error': 'New client partition already exists'}
+            os.rename(old_partition, new_partition)
+            if self._contained_partition_path(new_partition) is None:
+                return {'error': 'Partition path refused'}
 
         # Generate new recovery phrase for 24 hours
         new_recovery_phrase = self._generate_recovery_phrase()
@@ -808,7 +1029,7 @@ class EnhancedCleanPOBWSystem:
             last_ping=current_time,
             last_activity=current_time,
             consensus_weight=old_client.consensus_weight,
-            partition_path=old_client.partition_path.replace(old_client_id, new_client_id),
+            partition_path=new_partition,
             is_online=True,
             session_start=current_time,
             total_session_contribution_kb=0.0
@@ -1060,6 +1281,15 @@ class EnhancedCleanPOBWSystem:
 
         download_info = client.active_downloads[file_id]
         current_time = time.time()
+
+        # Active-egg cap: refuse (leaving the download active for a
+        # later retry) instead of growing active_eggs without limit.
+        egg_id_preview = f"clean_egg_{file_id}_{client_id}_{int(current_time)}"
+        if (egg_id_preview not in self.active_eggs
+                and len(self.active_eggs)
+                >= getattr(self, "max_active_eggs", MAX_ACTIVE_EGGS)):
+            print(f"⚠️  Active egg cap reached; egging deferred for {client_id}")
+            return None
 
         # Create completion hash with client key validation
         completion_data = f"{file_id}_{client_id}_{client.client_key}_{current_time}"
@@ -1339,7 +1569,9 @@ class EnhancedCleanPOBWSystem:
     def _cleanup_manager(self):
         """Clean up stale data and enforce 6-month retention"""
 
+        error_backoff = 60.0
         while self.running:
+            delay = 60.0  # Check every minute
             try:
                 current_time = time.time()
 
@@ -1347,16 +1579,24 @@ class EnhancedCleanPOBWSystem:
                 if current_time - self.last_cleanup_time >= self.cleanup_interval:
                     self._perform_cleanup()
                     self.last_cleanup_time = current_time
-
-                time.sleep(60)  # Check every minute
-
+                error_backoff = 60.0
             except Exception as e:
+                # Backoff sleep happens in finally: a persistent error
+                # must never spin this loop (it previously had no sleep
+                # on the exception path at all).
                 print(f"❌ Cleanup manager error: {e}")
+                delay = error_backoff
+                error_backoff = min(error_backoff * 2, 1800.0)
+            finally:
+                if self.running:
+                    time.sleep(delay)
 
     def _ping_manager(self):
         """Continuously ping active clients (those with 0.00178% pull) for luck system updates"""
 
+        error_backoff = 10.0
         while self.running:
+            delay = 60.0
             try:
                 current_time = time.time()
 
@@ -1381,12 +1621,15 @@ class EnhancedCleanPOBWSystem:
                 if active_pull_clients:
                     print(f"📶 Pinged {len(active_pull_clients)} active 0.00178% pull clients")
 
-                # Wait 10 seconds between ping cycles
-                time.sleep(10)
-
+                delay = 30.0 if active_pull_clients else 60.0
+                error_backoff = 10.0
             except Exception as e:
                 print(f"❌ Ping manager error: {e}")
-                time.sleep(10)  # Continue even on error
+                delay = error_backoff
+                error_backoff = min(error_backoff * 2, 300.0)
+            finally:
+                if self.running:
+                    time.sleep(delay)
 
     # NOTE (refactor 2026-12-02, S3): a shadowed first definition of `_consensus_manager` lived here (lines 1372-1410). Python kept only the later definition (now at ~1580), so this one never ran; it was removed. Live behaviour is unchanged: 30 s stats, 10 s consensus timeout checks, token-save ping.
 
@@ -1440,7 +1683,13 @@ class EnhancedCleanPOBWSystem:
                 cleaned_items += cursor.rowcount
                 conn.commit()
 
-            # 5. Update consensus board in database
+            # 5. Prune the bounded abuse/allocation collections so
+            # expired entries never hold their caps hostage.
+            self._prune_expired_bans(current_time)
+            self._prune_expired_allocations(current_time)
+            self._prune_stale_request_ips(current_time)
+
+            # 6. Update consensus board in database
             self._save_consensus_board()
 
         print(f"🧹 Cleanup complete: {cleaned_items} items cleaned")
@@ -1457,13 +1706,23 @@ class EnhancedCleanPOBWSystem:
             del self.board_wide_consensus[client_id]
 
         # Remove from online clients if present
-        if client_id in self.online_clients:
-            del self.online_clients[client_id]
+        online = self.online_clients.pop(client_id, None)
+        self.banned_clients.pop(self._bounded_client_key(client_id), None)
+        self.egg_speed_allocations.pop(client_id, None)
 
-        # Remove client partition
-        partition_path = os.path.join(self.storage_dir, f"clean_partition_{client_id}")
-        if os.path.exists(partition_path):
-            shutil.rmtree(partition_path)
+        # Remove the client partition, but only a containment-checked
+        # directory directly inside storage (never a symlink, never a
+        # path derived from the raw client id).
+        candidates = {self._partition_path_for(client_id)}
+        if online is not None:
+            candidates.add(online.partition_path)
+        for candidate in candidates:
+            contained = self._contained_partition_path(candidate)
+            if contained is not None and os.path.isdir(contained):
+                shutil.rmtree(contained)
+            elif candidate and os.path.lexists(candidate):
+                print(f"⚠️  Refusing to remove non-contained partition "
+                      f"path for {client_id}: {candidate}")
 
     def _disconnect_clean_client(self, client_id: str):
         """Cleanly disconnect inactive client"""
@@ -1501,7 +1760,9 @@ class EnhancedCleanPOBWSystem:
     def _consensus_manager(self):
         """Manage consensus validation"""
 
+        error_backoff = 30.0
         while self.running:
+            delay = 30.0
             try:
                 current_time = time.time()
 
@@ -1518,21 +1779,33 @@ class EnhancedCleanPOBWSystem:
                         print(f"⏰ Consensus timeout: {egg_id}")
                         del self.active_eggs[egg_id]
 
-                time.sleep(10)  # Check every 10 seconds
-
+                error_backoff = 30.0
             except Exception as e:
                 print(f"❌ Consensus manager error: {e}")
+                delay = error_backoff
+                error_backoff = min(error_backoff * 2, 300.0)
+            finally:
+                if self.running:
+                    time.sleep(delay)
 
     def _stats_manager(self):
         """Manage network stats updates"""
 
+        error_backoff = 30.0
         while self.running:
+            delay = 30.0  # Update every 30 seconds
             try:
                 self._update_clean_network_stats()
-                time.sleep(30)  # Update every 30 seconds
-
+                error_backoff = 30.0
             except Exception as e:
+                # Sleep in finally with backoff (previously the error
+                # path spun with no sleep at all).
                 print(f"❌ Stats manager error: {e}")
+                delay = error_backoff
+                error_backoff = min(error_backoff * 2, 300.0)
+            finally:
+                if self.running:
+                    time.sleep(delay)
 
     def _update_clean_network_stats(self):
         """Update clean network statistics"""
@@ -1592,8 +1865,13 @@ class EnhancedCleanPOBWSystem:
         self.stats_buffer.publish(stats_snapshot)
         self.current_network_stats = stats_snapshot
 
-        # Save to database (unconditional now — the old gate dropped
-        # locally computed stats whenever the coin flip failed).
+        # Persist only on material change; idle zero stats must not
+        # write a DB row every 30 seconds forever.
+        material = (online_count, total_download, total_upload,
+                    total_contributed, active_eggs_count)
+        if material == getattr(self, '_last_stats_material', None):
+            return
+        self._last_stats_material = material
         with sqlite3.connect(self.consensus_db) as conn:
             cursor = conn.cursor()
             cursor.execute('''
@@ -1621,12 +1899,17 @@ class EnhancedCleanPOBWSystem:
         try:
             with sqlite3.connect(self.consensus_db) as conn:
                 cursor = conn.cursor()
-                cursor.execute('SELECT * FROM consensus_board')
+                cap = getattr(self, "max_board_clients", MAX_BOARD_CLIENTS)
+                cursor.execute(
+                    'SELECT * FROM consensus_board '
+                    'ORDER BY last_activity DESC LIMIT ?', (cap,))
 
                 for row in cursor.fetchall():
                     (client_id, client_key_hash, first_seen, last_activity,
                      total_contributions_kb, total_eggs_hatched, consensus_reputation,
                      is_active, retention_expires) = row
+                    if not self._valid_client_id(client_id):
+                        continue
 
                     self.board_wide_consensus[client_id] = BoardWideConsensusData(
                         client_id=client_id,
@@ -1825,25 +2108,37 @@ class EnhancedCleanPOBWSystem:
         if self._is_client_banned(client_id):
             return True
 
-        # Initialize request tracking
-        if ip_address not in self.client_request_counts:
-            self.client_request_counts[ip_address] = []
+        # Per-IP tracking is keyed by a bounded string and the key set
+        # itself is capped: a flood of distinct IPs must not grow this
+        # dict forever.  Stale keys are reclaimed first; if it is still
+        # full the request is refused without adding a key (and without
+        # banning a client id for someone else's IP flood).
+        ip_key = str(ip_address)[:MAX_IP_KEY_LEN]
+        if ip_key not in self.client_request_counts:
+            cap = getattr(self, "max_request_ip_keys", MAX_REQUEST_IP_KEYS)
+            if len(self.client_request_counts) >= cap:
+                self._prune_stale_request_ips(current_time)
+            if len(self.client_request_counts) >= cap:
+                return True
+            self.client_request_counts[ip_key] = []
 
         # Clean old requests (older than 1 minute)
-        self.client_request_counts[ip_address] = [
-            timestamp for timestamp in self.client_request_counts[ip_address]
+        self.client_request_counts[ip_key] = [
+            timestamp for timestamp in self.client_request_counts[ip_key]
             if current_time - timestamp < 60
         ]
 
-        # Add current request
-        self.client_request_counts[ip_address].append(current_time)
+        # Add current request, but never store more timestamps than the
+        # DDoS threshold needs to trip.
+        if len(self.client_request_counts[ip_key]) <= self.ddos_threshold_per_minute:
+            self.client_request_counts[ip_key].append(current_time)
 
-        request_count = len(self.client_request_counts[ip_address])
+        request_count = len(self.client_request_counts[ip_key])
 
         # DDoS detection
         if request_count > self.ddos_threshold_per_minute:
             self._handle_abuse(client_id, "DDoS_ATTACK",
-                             f"Excessive requests: {request_count}/min from {ip_address}")
+                             f"Excessive requests: {request_count}/min from {ip_key}")
             return True
 
         # High request rate detection
@@ -1859,12 +2154,13 @@ class EnhancedCleanPOBWSystem:
         current_time = time.time()
 
         # Check in-memory banned clients
-        if client_id in self.banned_clients:
-            if self.banned_clients[client_id] > current_time:
+        ban_key = self._bounded_client_key(client_id)
+        if ban_key in self.banned_clients:
+            if self.banned_clients[ban_key] > current_time:
                 return True
             else:
                 # Ban expired, remove from memory
-                del self.banned_clients[client_id]
+                del self.banned_clients[ban_key]
 
         # Check board-wide consensus ban status
         if client_id in self.board_wide_consensus:
@@ -1887,16 +2183,27 @@ class EnhancedCleanPOBWSystem:
 
         current_time = time.time()
 
-        # Get or create consensus data
-        if client_id not in self.board_wide_consensus:
-            self.board_wide_consensus[client_id] = BoardWideConsensusData(
-                client_id=client_id, client_key_hash="", first_seen=current_time,
+        # Get or create consensus data, respecting the board cap.  If
+        # the board is full of live entries the ban is still recorded
+        # in banned_clients below; no live entry is evicted for it.
+        board_key = self._bounded_client_key(client_id)
+        if board_key not in self.board_wide_consensus \
+                and self._board_room_for(board_key):
+            self.board_wide_consensus[board_key] = BoardWideConsensusData(
+                client_id=board_key, client_key_hash="", first_seen=current_time,
                 last_activity=current_time, total_contributions_kb=0,
                 total_eggs_hatched=0, consensus_reputation=0.0, is_active=False,
                 retention_expires=current_time + (6 * 30 * 24 * 3600)
             )
 
-        consensus_data = self.board_wide_consensus[client_id]
+        consensus_data = self.board_wide_consensus.get(board_key)
+        if consensus_data is None:
+            consensus_data = BoardWideConsensusData(
+                client_id=board_key, client_key_hash="", first_seen=current_time,
+                last_activity=current_time, total_contributions_kb=0,
+                total_eggs_hatched=0, consensus_reputation=0.0, is_active=False,
+                retention_expires=current_time + (6 * 30 * 24 * 3600)
+            )
 
         # Increment abuse strikes
         consensus_data.abuse_strikes += 1
@@ -1926,8 +2233,19 @@ class EnhancedCleanPOBWSystem:
         consensus_data.ban_expires = ban_expires
         consensus_data.ban_reason = f"{abuse_type}: {details}"
 
-        # Add to in-memory banned clients
-        self.banned_clients[client_id] = ban_expires
+        # Add to in-memory banned clients, capped: expired bans are
+        # pruned first, then the earliest-expiring ban is evicted so
+        # the newest ban is always the one enforced.
+        ban_key = self._bounded_client_key(client_id)
+        if ban_key not in self.banned_clients:
+            cap = getattr(self, "max_banned_clients", MAX_BANNED_CLIENTS)
+            if len(self.banned_clients) >= cap:
+                self._prune_expired_bans(current_time)
+            while len(self.banned_clients) >= cap and self.banned_clients:
+                earliest = min(self.banned_clients,
+                               key=lambda k: self.banned_clients[k])
+                del self.banned_clients[earliest]
+        self.banned_clients[ban_key] = ban_expires
 
         # Disconnect client if online
         if client_id in self.online_clients:
@@ -1944,6 +2262,16 @@ class EnhancedCleanPOBWSystem:
 
         client = self.online_clients[client_id]
         current_time = time.time()
+
+        # Allocation cap, checked before any eggs are consumed so a
+        # refused allocation never eats the client's balance.
+        self._prune_expired_allocations(current_time)
+        if (client_id not in self.egg_speed_allocations
+                and len(self.egg_speed_allocations)
+                >= getattr(self, "max_speed_allocations",
+                           MAX_SPEED_ALLOCATIONS)):
+            print(f"⚠️  Speed allocation cap reached; refused for {client_id}")
+            return False
 
         # Check if client has enough eggs (DINOs + CROCs)
         total_eggs = client.dino_balance + client.croc_balance
@@ -2273,6 +2601,7 @@ CLEAN_POBW_HOMEPAGE_HTML = '''
 
     <script>
         function updateCleanStats() {
+            if (document.hidden) return;
             // Update network stats
             fetch('/api/network_stats')
                 .then(response => response.json())
@@ -2377,9 +2706,9 @@ CLEAN_POBW_HOMEPAGE_HTML = '''
                 .catch(error => console.error('Error fetching eggs status:', error));
         }
 
-        // Update every 5 seconds
         updateCleanStats();
-        setInterval(updateCleanStats, 5000);
+        setInterval(updateCleanStats, 30000);
+        document.addEventListener('visibilitychange', function() { if (!document.hidden) updateCleanStats(); });
     </script>
 </body>
 </html>

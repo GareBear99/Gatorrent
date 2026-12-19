@@ -168,6 +168,7 @@ class EggCrackingSystem:
         }
         
         self.crack_sessions.append(crack_session)
+        del self.crack_sessions[:-500]  # bounded history: newest 500 kept
         
         # Save configuration
         self.save_config()
@@ -496,48 +497,13 @@ class IntegratedEggingNodeSystem:
         return result
     
     def get_available_nodes(self) -> List[Dict]:
-        """Get list of available nodes for connection"""
-        # Mock node list - would come from actual node discovery
-        available_nodes = [
-            {
-                "node_id": "node-alpha",
-                "name": "Alpha Node",
-                "luck_bonus": 0.05,  # 5% luck bonus
-                "efficiency_bonus": 0.02,  # 2% efficiency bonus
-                "location": "US-East",
-                "premium_required": False,
-                "status": "online"
-            },
-            {
-                "node_id": "node-beta",
-                "name": "Beta Node", 
-                "luck_bonus": 0.10,  # 10% luck bonus
-                "efficiency_bonus": 0.05,  # 5% efficiency bonus
-                "location": "EU-West",
-                "premium_required": False,
-                "status": "online"
-            },
-            {
-                "node_id": "node-gamma",
-                "name": "Gamma Node",
-                "luck_bonus": 0.15,  # 15% luck bonus
-                "efficiency_bonus": 0.08,  # 8% efficiency bonus
-                "location": "Asia-Pacific",
-                "premium_required": False,
-                "status": "online"
-            },
-            {
-                "node_id": "node-premium",
-                "name": "Premium Node",
-                "luck_bonus": 0.25,  # 25% luck bonus
-                "efficiency_bonus": 0.15,  # 15% efficiency bonus
-                "location": "Global",
-                "premium_required": True,
-                "status": "online" if self.is_premium else "premium_only"
-            }
-        ]
-        
-        return available_nodes
+        """Real discovered nodes only.
+
+        No node-discovery service is configured in this build, so the
+        truthful result is an empty list rather than invented online
+        nodes with fictional bonuses.
+        """
+        return []
 
 
 # Main integration class for easy import

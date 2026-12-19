@@ -18,6 +18,36 @@ from gatorrent_common import STATE_HOME, save_secret_json
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+# Bounds (2026-12-12 waste audit): every persisted list/dict here was
+# append-forever and whole-file-rewritten on each event. Caps keep the
+# most recent history; identity keys are never evicted (dropping a key
+# loses the identity, and a single-user client holds ~1).
+MAX_DOWNLOAD_COMPLETIONS = 5000
+MAX_VPS_CONTRIBUTIONS = 5000
+MAX_EGG_TRACKERS = 10000
+MAX_HASH_CHAIN = 16
+MAX_EGGS_PER_COMPLETION = 1000
+MAX_LOAD_BYTES = 32 * 1024 * 1024
+
+
+def _atomic_write_json(path, data):
+    """tmp + fsync + os.replace: a crash cannot tear the only copy."""
+    import secrets as _secrets
+    tmp = path + "." + _secrets.token_hex(6) + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
 @dataclass
 class ClientKey:
     """Represents a client's unique identification key"""
@@ -186,7 +216,7 @@ class ClientKeyEggTracker:
 
         # Add to hash chain
         consumption_hash = hashlib.sha256(f"{egg.egg_hash}:{consumer_key_id}:{egg.consumption_timestamp}".encode()).hexdigest()
-        egg.hash_chain.append(consumption_hash)
+        self._append_hash(egg, consumption_hash)
 
         # Update consumer stats
         self.client_keys[consumer_key_id].total_eggs_received += 1
@@ -201,6 +231,11 @@ class ClientKeyEggTracker:
                                           total_size_mb: float, eggs_used: List[str]) -> DownloadCompletion:
         """Process download completion and distribute eggs to providers"""
         completion_timestamp = time.time()
+        if len(eggs_used) > MAX_EGGS_PER_COMPLETION:
+            logger.warning(
+                f"eggs_used capped {len(eggs_used)} -> "
+                f"{MAX_EGGS_PER_COMPLETION} for {download_id}")
+            eggs_used = list(eggs_used[:MAX_EGGS_PER_COMPLETION])
 
         # Generate completion hash
         completion_data = f"{download_id}:{url}:{completion_timestamp}:{':'.join(eggs_used)}"
@@ -221,17 +256,19 @@ class ClientKeyEggTracker:
 
         # Get unique provider keys from eggs used
         provider_keys = []
+        _seen_providers = set()
         for egg_id in eggs_used:
             if egg_id in self.egg_trackers:
                 egg = self.egg_trackers[egg_id]
-                if egg.creator_client_key not in provider_keys:
+                if egg.creator_client_key not in _seen_providers:
+                    _seen_providers.add(egg.creator_client_key)
                     provider_keys.append(egg.creator_client_key)
 
                 # Mark egg as distributed
                 egg.status = 'distributed'
                 distribution_hash = hashlib.sha256(f"{egg.egg_hash}:distributed:{completion_timestamp}".encode()).hexdigest()
                 egg.distribution_hash = distribution_hash
-                egg.hash_chain.append(distribution_hash)
+                self._append_hash(egg, distribution_hash)
 
         # Calculate VPS contribution (11.33% of total egg value)
         total_gat_value = sum(self.egg_trackers[egg_id].gat_value for egg_id in eggs_used if egg_id in self.egg_trackers)
@@ -253,6 +290,7 @@ class ClientKeyEggTracker:
         )
 
         self.download_completions.append(completion)
+        del self.download_completions[:-1000]  # bounded history: newest 1000 kept
 
         # Distribute eggs to providers
         self._distribute_eggs_to_providers(provider_keys, total_crocs, total_dinos, completion_hash)
@@ -307,6 +345,7 @@ class ClientKeyEggTracker:
         }
 
         self.vps_contributions.append(contribution_record)
+        del self.vps_contributions[:-1000]  # bounded history: newest 1000 kept
         self._save_vps_contributions()
 
         logger.info(f"VPS contribution recorded: {contribution_amount:.4f} GAT")
@@ -446,12 +485,52 @@ class ClientKeyEggTracker:
         return {k: v for k, v in self.client_keys.items() if v.wallet_address}
 
     # Storage methods
+    @staticmethod
+    def _append_hash(egg, value):
+        egg.hash_chain.append(value)
+        if len(egg.hash_chain) > MAX_HASH_CHAIN:
+            del egg.hash_chain[:-MAX_HASH_CHAIN]
+
+    def _cap_lists(self):
+        """Enforce caps in place, keeping the most recent history."""
+        if len(self.download_completions) > MAX_DOWNLOAD_COMPLETIONS:
+            del self.download_completions[:-MAX_DOWNLOAD_COMPLETIONS]
+        if len(self.vps_contributions) > MAX_VPS_CONTRIBUTIONS:
+            del self.vps_contributions[:-MAX_VPS_CONTRIBUTIONS]
+        excess = len(self.egg_trackers) - MAX_EGG_TRACKERS
+        if excess > 0:
+            # Evict oldest finished eggs first; only touch still-created
+            # eggs if finished ones do not cover the excess.
+            ordered = sorted(
+                self.egg_trackers.values(),
+                key=lambda e: (e.status == 'created',
+                               e.creation_timestamp))
+            for egg in ordered[:excess]:
+                del self.egg_trackers[egg.egg_id]
+
+    @staticmethod
+    def _load_json_capped(path):
+        if not os.path.exists(path):
+            return None
+        if os.path.getsize(path) > MAX_LOAD_BYTES:
+            logger.error(
+                f"Refusing to load oversized state file {path} "
+                f"({os.path.getsize(path)} > {MAX_LOAD_BYTES} bytes)")
+            return None
+        with open(path, 'r') as f:
+            return json.load(f)
+
     def _load_client_keys(self) -> Dict[str, ClientKey]:
         try:
-            if os.path.exists(self.client_keys_file):
-                with open(self.client_keys_file, 'r') as f:
-                    data = json.load(f)
-                    return {k: ClientKey(**v) for k, v in data.items()}
+            data = self._load_json_capped(self.client_keys_file)
+            if isinstance(data, dict):
+                out = {}
+                for k, v in data.items():
+                    try:
+                        out[k] = ClientKey(**v)
+                    except Exception:
+                        logger.error(f"Skipping malformed client key {k}")
+                return out
         except Exception as e:
             logger.error(f"Error loading client keys: {e}")
         return {}
@@ -467,53 +546,82 @@ class ClientKeyEggTracker:
 
     def _load_egg_trackers(self) -> Dict[str, EggTracker]:
         try:
-            if os.path.exists(self.egg_tracker_file):
-                with open(self.egg_tracker_file, 'r') as f:
-                    data = json.load(f)
-                    return {k: EggTracker(**v) for k, v in data.items()}
+            data = self._load_json_capped(self.egg_tracker_file)
+            if isinstance(data, dict):
+                out = {}
+                for k, v in data.items():
+                    try:
+                        egg = EggTracker(**v)
+                        egg.hash_chain = list(
+                            egg.hash_chain or [])[-MAX_HASH_CHAIN:]
+                        out[k] = egg
+                    except Exception:
+                        logger.error(f"Skipping malformed egg tracker {k}")
+                if len(out) > MAX_EGG_TRACKERS:
+                    keep = sorted(
+                        out.values(),
+                        key=lambda e: (e.status == 'created',
+                                       e.creation_timestamp)
+                        )[-MAX_EGG_TRACKERS:]
+                    out = {e.egg_id: e for e in keep}
+                return out
         except Exception as e:
             logger.error(f"Error loading egg trackers: {e}")
         return {}
 
     def _save_egg_trackers(self):
         try:
+            self._cap_lists()
             data = {k: asdict(v) for k, v in self.egg_trackers.items()}
-            with open(self.egg_tracker_file, 'w') as f:
-                json.dump(data, f, indent=2)
+            _atomic_write_json(self.egg_tracker_file, data)
         except Exception as e:
             logger.error(f"Error saving egg trackers: {e}")
 
     def _load_download_completions(self) -> List[DownloadCompletion]:
         try:
-            if os.path.exists(self.download_completions_file):
-                with open(self.download_completions_file, 'r') as f:
-                    data = json.load(f)
-                    return [DownloadCompletion(**item) for item in data]
+            data = self._load_json_capped(self.download_completions_file)
+            if isinstance(data, list):
+                out = []
+                for item in data[-MAX_DOWNLOAD_COMPLETIONS:]:
+                    try:
+                        rec = DownloadCompletion(**item)
+                        rec.eggs_consumed = list(
+                            rec.eggs_consumed or []
+                            )[:MAX_EGGS_PER_COMPLETION]
+                        rec.recipient_keys = list(
+                            rec.recipient_keys or []
+                            )[:MAX_EGGS_PER_COMPLETION]
+                        out.append(rec)
+                    except Exception:
+                        logger.error("Skipping malformed completion record")
+                return out
         except Exception as e:
             logger.error(f"Error loading download completions: {e}")
         return []
 
     def _save_download_completions(self):
         try:
-            data = [asdict(completion) for completion in self.download_completions]
-            with open(self.download_completions_file, 'w') as f:
-                json.dump(data, f, indent=2)
+            self._cap_lists()
+            data = [asdict(c) for c in self.download_completions]
+            _atomic_write_json(self.download_completions_file, data)
         except Exception as e:
             logger.error(f"Error saving download completions: {e}")
 
     def _load_vps_contributions(self) -> List[Dict]:
         try:
-            if os.path.exists(self.vps_contributions_file):
-                with open(self.vps_contributions_file, 'r') as f:
-                    return json.load(f)
+            data = self._load_json_capped(self.vps_contributions_file)
+            if isinstance(data, list):
+                return [r for r in data[-MAX_VPS_CONTRIBUTIONS:]
+                        if isinstance(r, dict)]
         except Exception as e:
             logger.error(f"Error loading VPS contributions: {e}")
         return []
 
     def _save_vps_contributions(self):
         try:
-            with open(self.vps_contributions_file, 'w') as f:
-                json.dump(self.vps_contributions, f, indent=2)
+            self._cap_lists()
+            _atomic_write_json(self.vps_contributions_file,
+                               self.vps_contributions)
         except Exception as e:
             logger.error(f"Error saving VPS contributions: {e}")
 
