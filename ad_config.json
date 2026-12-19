@@ -36,7 +36,7 @@
     {
       "id": "winter-sale",
       "text": "itch Winter Sale: 18 packs, all for $6.50 \u2014 ends Jan 5.",
-      "click_url": "https://garebearproductionz.itch.io/"
+      "click_url": "https://itch.io/s/233015/winter-sale-2026"
     },
     {
       "id": "geometric-relic-ciphers",
@@ -57,6 +57,11 @@
       "id": "hub-plugins",
       "text": "FreeEQ8 and more plugins at TizWildin Entertainment HUB.",
       "click_url": "https://garebear99.github.io/TizWildinEntertainmentHUB/"
+    },
+    {
+      "id": "lucid",
+      "text": "Lucid Terminal \u2014 synth-first platform, LuciferAI built in.",
+      "click_url": "https://github.com/GareBear99/lucid-terminal"
     },
     {
       "id": "admension",
