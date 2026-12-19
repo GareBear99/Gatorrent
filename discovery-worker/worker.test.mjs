@@ -189,3 +189,87 @@ test("rotating egress: bound re-announce lands via recent observed", async () =>
     signer: other})).json();
   assert.equal(data.stored, false);
 });
+
+function fakeStorage() {
+  const map = new Map();
+  return {map, alarmAt: null,
+    async get(k) { return map.get(k); },
+    async put(k, v) { map.set(k, structuredClone(v)); },
+    async delete(keys) { for (const k of [].concat(keys)) map.delete(k); },
+    async list({prefix}) {
+      return new Map([...map].filter(([k]) => k.startsWith(prefix))
+        .map(([k, v]) => [k, structuredClone(v)])); },
+    async setAlarm(at) { this.alarmAt = at; },
+    async deleteAlarm() { this.alarmAt = null; }};
+}
+function roomOver(storage, env) {
+  // blockConcurrencyWhile runs the load before any fetch, as in prod.
+  let loaded;
+  const state = {storage, blockConcurrencyWhile(fn) { loaded = fn(); }};
+  const room = new DiscoveryRoom(state, env);
+  room._loaded = loaded;
+  return room;
+}
+
+test("announce+receipt+cert survive DO eviction via storage", async () => {
+  const storage = fakeStorage();
+  const f = await fixture();
+  // Rebuild fixture room over fake storage, reusing its identities:
+  // simpler to drive a fresh room with the same sync helper shape.
+  const env = {ROOT_PUBLIC_HEX: f.root.pub};
+  let room = roomOver(storage, env); await room._loaded;
+  const now = Date.now() / 1000;
+  const certBody = {pool_id: "gatorrent", owner: f.owner.pub, epoch: 1,
+    kind: "initial", issued_at: now, expires_at: now + 100000};
+  const cert = await f.root.sign(certBody);
+  async function syncOn(rm, {host = "8.8.8.8", observed = "8.8.8.8"} = {}) {
+    const body = {peer: f.peer.pub, host, port: 43123, pool_id: "gatorrent",
+      owner_epoch: 1, expires_at: now + 172800, nonce: "0123456789abcdef"};
+    const signed = await f.peer.sign(body);
+    return rm.fetch(new Request("https://x/v1/sync", {method: "POST",
+      headers: {"cf-connecting-ip": observed},
+      body: JSON.stringify({announcement_body: signed.exact,
+        announcement_signature: signed.sig,
+        cert_body: cert.exact, cert_signature: cert.sig})}));
+  }
+  // Placeholder on instance 1, evict, bound re-announce from other
+  // egress on instance 2: persisted observed memory must land it.
+  let data = await (await syncOn(room,
+    {host: "127.0.0.1", observed: "2606:54c1:1:14ed::1"})).json();
+  assert.equal(data.stored, false);
+  room = roomOver(storage, env); await room._loaded;
+  data = await (await syncOn(room,
+    {host: "2606:54c1:1:14ed::1", observed: "2606:54c1:1:cd8::2"})).json();
+  assert.equal(data.stored, true);
+  // Receipt on instance 2, replay after eviction must dedupe.
+  const sender = await identity();
+  const rbody = {job_id: "ab".repeat(16), chunk_index: 0, sender: sender.pub,
+    receiver: f.peer.pub, bytes: 65536, nonce: "cd".repeat(16),
+    at: Date.now() / 1000};
+  const rsigned = await f.peer.sign(rbody);
+  const post = rm => rm.fetch(new Request("https://x/v1/receipts",
+    {method: "POST", headers: {"cf-connecting-ip": "8.8.8.8"},
+     body: JSON.stringify({receipts: [{receipt_body: rsigned.exact,
+       receipt_signature: rsigned.sig}]})}));
+  assert.equal((await (await post(room)).json()).stored_count, 1);
+  assert.ok(storage.alarmAt > Date.now()); // expiry alarm armed
+  // Evict: brand-new instance, same storage. Stats must not zero.
+  room = roomOver(storage, env); await room._loaded;
+  let stats = await (await room.fetch(
+    new Request("https://x/v1/pool-stats.json"))).json();
+  assert.equal(stats.active_clients, 1);
+  assert.equal(stats.pool_peers_known, 1);
+  assert.equal(stats.receipts, 1);
+  assert.equal(stats.verified_bytes_served, 65536);
+  assert.equal((await (await post(room)).json()).stored_count, 0);
+  // Expiry cleanup removes storage keys, not just memory.
+  const rec = storage.map.get(`peer:${f.peer.pub}`);
+  rec.expires_at = Date.now() / 1000 - 1;
+  storage.map.set(`peer:${f.peer.pub}`, rec);
+  room = roomOver(storage, env); await room._loaded;
+  stats = await (await room.fetch(
+    new Request("https://x/v1/pool-stats.json"))).json();
+  assert.equal(stats.active_clients, 0);
+  assert.equal(stats.pool_peers_known, 0);
+  assert.equal(storage.map.has(`peer:${f.peer.pub}`), false);
+});

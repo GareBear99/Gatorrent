@@ -1,9 +1,16 @@
 // Gatorrent discovery phone book (Cloudflare Worker + one Durable Object).
 // Control plane only: signed peer announcements and the highest verified
 // owner certificate. No file bytes, downloads, media, or ledger data.
-// State is intentionally ephemeral in the Durable Object instance; if it
-// is evicted, clients re-announce on next start, address change, or on-demand work. This
-// avoids free-tier KV write quotas becoming the discovery bottleneck.
+// Announcements, receipts, the owner certificate, and recent-observed
+// egress memory persist in the Durable Object's own storage (SQLite-
+// backed, migration v1 new_sqlite_classes). In-memory-only state was
+// proven live 2026-12-19 to vanish on DO eviction within ~90 s idle:
+// stored:true + active_clients:1, then active:0/known:0 well inside
+// the 30-min active window and 48-h announcement TTL, so pool stats
+// read honest zero for linked clients. No KV namespace, no heartbeat:
+// writes happen only on signed sync/receipt events, expiry cleanup is
+// lazy on access plus a DO alarm at the next expiry. Rate-limit state
+// stays in memory (ephemeral anti-abuse only).
 export const POOL_ID = "gatorrent";
 export const ANNOUNCEMENT_TTL_SECONDS = 172800; // 48-hour signed record
 export const DISCOVERY_MODE = "event-driven";
@@ -160,17 +167,84 @@ export class DiscoveryRoom {
     // this, stored=false forever and pool stats stay at honest zero
     // for a client that is actually linked.
     this.observedByPeer = new Map();
+    this.storage = state?.storage ?? null;
+    if (this.storage && state.blockConcurrencyWhile)
+      state.blockConcurrencyWhile(async () => {
+        await this.load();
+        await this.prune(Date.now() / 1000);
+        await this.scheduleAlarm();
+      });
   }
-  rememberObserved(peer, observed, now) {
+  async load() {
+    if (!this.storage) return;
+    const [peers, receipts, observed, meta] = await Promise.all([
+      this.storage.list({prefix: "peer:"}),
+      this.storage.list({prefix: "receipt:"}),
+      this.storage.list({prefix: "observed:"}),
+      this.storage.get("meta"),
+    ]);
+    for (const [key, value] of peers)
+      if (value && value.peer === key.slice(5)) this.peers.set(value.peer, value);
+    for (const [key, value] of receipts)
+      if (value && Number.isFinite(value.received_at))
+        this.receipts.set(key.slice(8), value);
+    for (const [key, value] of observed)
+      if (Array.isArray(value))
+        this.observedByPeer.set(key.slice(9),
+          new Map(value.filter(e => Array.isArray(e) && e.length === 2)));
+    if (meta && typeof meta === "object") {
+      this.certificate = meta.certificate ?? null;
+      this.receiptBytesTotal = meta.receiptBytesTotal || 0;
+      this.firstReceiptAt = meta.firstReceiptAt ?? null;
+    }
+  }
+  async persistMeta() {
+    if (this.storage) await this.storage.put("meta", {
+      certificate: this.certificate,
+      receiptBytesTotal: this.receiptBytesTotal,
+      firstReceiptAt: this.firstReceiptAt});
+  }
+  async prune(now) {
+    const dead = [];
+    for (const [peer, old] of this.peers)
+      if (old.expires_at <= now) { this.peers.delete(peer); dead.push(`peer:${peer}`); }
+    for (const [k, r] of this.receipts)
+      if (now - r.received_at > RECEIPT_WINDOW_SECONDS) {
+        this.receipts.delete(k); dead.push(`receipt:${k}`); }
+    for (const [peer, hosts] of this.observedByPeer) {
+      let changed = false;
+      for (const [host, at] of hosts)
+        if (now - at > OBSERVED_MEMORY_SECONDS) { hosts.delete(host); changed = true; }
+      if (!hosts.size) { this.observedByPeer.delete(peer); dead.push(`observed:${peer}`); }
+      else if (changed && this.storage)
+        await this.storage.put(`observed:${peer}`, [...hosts]);
+    }
+    if (dead.length && this.storage) await this.storage.delete(dead);
+    return dead.length;
+  }
+  async scheduleAlarm() {
+    if (!this.storage?.setAlarm) return;
+    let next = Infinity;
+    for (const a of this.peers.values()) next = Math.min(next, a.expires_at);
+    for (const r of this.receipts.values())
+      next = Math.min(next, r.received_at + RECEIPT_WINDOW_SECONDS + 1);
+    for (const hosts of this.observedByPeer.values())
+      for (const at of hosts.values())
+        next = Math.min(next, at + OBSERVED_MEMORY_SECONDS + 1);
+    if (Number.isFinite(next))
+      await this.storage.setAlarm(Math.max(next * 1000, Date.now() + 1000));
+    else if (this.storage.deleteAlarm) await this.storage.deleteAlarm();
+  }
+  async alarm() {
+    await this.prune(Date.now() / 1000);
+    await this.scheduleAlarm();
+  }
+  async rememberObserved(peer, observed, now) {
     if (isPrivateOrLoopback(observed)) return;
     let hosts = this.observedByPeer.get(peer);
     if (!hosts) {
       if (this.observedByPeer.size >= MAX_OBSERVED_PEERS) {
-        for (const [p, h] of this.observedByPeer) {
-          for (const [host, at] of h)
-            if (now - at > OBSERVED_MEMORY_SECONDS) h.delete(host);
-          if (!h.size) this.observedByPeer.delete(p);
-        }
+        await this.prune(now);
         if (this.observedByPeer.size >= MAX_OBSERVED_PEERS) return;
       }
       hosts = new Map(); this.observedByPeer.set(peer, hosts);
@@ -180,6 +254,7 @@ export class DiscoveryRoom {
     hosts.set(observed, now);
     while (hosts.size > MAX_OBSERVED_HOSTS_PER_PEER)
       hosts.delete(hosts.keys().next().value);
+    if (this.storage) await this.storage.put(`observed:${peer}`, [...hosts]);
   }
   recentlyObserved(peer, host, now) {
     const hosts = this.observedByPeer.get(peer);
@@ -204,10 +279,8 @@ export class DiscoveryRoom {
     old.push(nowMs); this.rate.set(key, old);
     return old.length > max;
   }
-  poolStats(now = Date.now() / 1000) {
-    for (const [peer, old] of this.peers) if (old.expires_at <= now) this.peers.delete(peer);
-    for (const [k, r] of this.receipts)
-      if (now - r.received_at > RECEIPT_WINDOW_SECONDS) this.receipts.delete(k);
+  async poolStats(now = Date.now() / 1000) {
+    if (await this.prune(now)) await this.scheduleAlarm();
     const active = [...this.peers.values()]
       .filter(a => now - (a.seen_at || 0) <= ACTIVE_WINDOW_SECONDS).length;
     let windowBytes = 0; const perPeer = new Map();
@@ -281,11 +354,14 @@ export class DiscoveryRoom {
     const key = `${r.job_id}:${r.chunk_index}:${r.sender}:${r.receiver}`;
     if (this.receipts.has(key)) continue;
     if (this.receipts.size >= MAX_RECEIPTS) break;
-    this.receipts.set(key, {...r, received_at: now});
+    const record = {...r, received_at: now};
+    this.receipts.set(key, record);
+    if (this.storage) await this.storage.put(`receipt:${key}`, record);
     this.receiptBytesTotal += r.bytes;
     if (!this.firstReceiptAt) this.firstReceiptAt = now;
     storedCount++;
     }
+    if (storedCount) { await this.persistMeta(); await this.scheduleAlarm(); }
     return json({ok: true, stored: storedCount > 0, stored_count: storedCount});
   }
   async fetch(request) {
@@ -293,7 +369,7 @@ export class DiscoveryRoom {
     if (url.pathname === "/health") return json({ok: true, service: "gatorrent-discovery",
       mode: DISCOVERY_MODE, announcement_ttl_seconds: ANNOUNCEMENT_TTL_SECONDS});
     if (url.pathname === "/v1/pool-stats.json" && request.method === "GET")
-      return json(this.poolStats(), 200, {"Access-Control-Allow-Origin": "*",
+      return json(await this.poolStats(), 200, {"Access-Control-Allow-Origin": "*",
         "Cache-Control": "public, max-age=15"});
     if (url.pathname === "/v1/receipts" && request.method === "POST")
       return this.acceptReceipt(request);
@@ -349,8 +425,12 @@ export class DiscoveryRoom {
         return json({ok: false, error: "bad owner certificate"}, 401);
       if (!this.certificate || body.owner_cert.epoch > this.certificate.epoch) {
         this.certificate = {...body.owner_cert, signature: body.cert_signature};
+        const dead = [];
         for (const [peer, old] of this.peers)
-          if (old.owner_epoch < this.certificate.epoch) this.peers.delete(peer);
+          if (old.owner_epoch < this.certificate.epoch) {
+            this.peers.delete(peer); dead.push(`peer:${peer}`); }
+        if (dead.length && this.storage) await this.storage.delete(dead);
+        await this.persistMeta();
       }
     }
     if (!await validAnnouncement(ann, body.announcement_signature, body.announcement_body, now))
@@ -365,7 +445,7 @@ export class DiscoveryRoom {
     const stale = this.certificate && ann.owner_epoch < this.certificate.epoch;
     // Record this request's server-observed egress under the signed
     // peer key before judging the bound host (see constructor note).
-    this.rememberObserved(ann.peer, observed, now);
+    await this.rememberObserved(ann.peer, observed, now);
     if (!allowPrivate && isPrivateOrLoopback(ann.host)) {
       // Placeholder/local announcement: teach the client its observed
       // public address, store nothing, and let it re-announce bound.
@@ -375,7 +455,7 @@ export class DiscoveryRoom {
                !this.recentlyObserved(ann.peer, ann.host, now)) {
       stored = false; // teach observed below; never store third-party host
     } else if (!stale) {
-      for (const [peer, old] of this.peers) if (old.expires_at <= now) this.peers.delete(peer);
+      await this.prune(now);
       if (!this.peers.has(ann.peer) && this.peers.size >= MAX_PEERS)
         return json({ok: false, error: "discovery full", retry_after_seconds: 600}, 503, {"Retry-After": "600"});
       if (!this.peers.has(ann.peer)) {
@@ -385,9 +465,15 @@ export class DiscoveryRoom {
         if (sameNet >= MAX_PEERS_PER_NETWORK)
           return json({ok: false, error: "discovery network full", retry_after_seconds: 600}, 503, {"Retry-After": "600"});
       }
-      this.peers.set(ann.peer, {...ann, signature: body.announcement_signature, seen_at: now}); stored = true;
+      const record = {...ann, signature: body.announcement_signature, seen_at: now};
+      this.peers.set(ann.peer, record);
+      // Persist before answering stored:true, so eviction right after
+      // this response cannot resurrect the honest-zero pool stats.
+      if (this.storage) await this.storage.put(`peer:${ann.peer}`, record);
+      stored = true;
     }
-    for (const [peer, old] of this.peers) if (old.expires_at <= now) this.peers.delete(peer);
+    await this.prune(now);
+    await this.scheduleAlarm();
     let live = [...this.peers.values()].filter(a => a.peer !== ann.peer &&
       !(this.certificate && a.peer === this.certificate.owner));
     if (live.length > MAX_RETURNED) {
