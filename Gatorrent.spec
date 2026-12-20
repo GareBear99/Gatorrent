@@ -43,6 +43,7 @@ it into the bundle, then signs via build_macos_local.sh.
 """
 import importlib.util
 import os
+import shutil
 import sys
 
 ROOT = os.path.abspath(SPECPATH)  # noqa: F821 -- injected by PyInstaller
@@ -190,7 +191,7 @@ hiddenimports = [
     "egg_discovery_system", "egging_siphon_system",
     "enhanced_pobw_clean_system", "enhanced_server_egging_system",
     "format_utils", "gat_egging_system", "gatorrent_common",
-    "gatorrent_tutorial", "integrated_egging_node_system",
+    "gatorrent_tutorial", "integrated_egging_node_system", "nat_port_mapping",
     "luck_sparkles_system", "node_connect_dialog",
     "node_connect_system", "pobw_consensus_integration",
     "pool_client", "pool_detector", "pool_economy",
@@ -230,6 +231,18 @@ if _optional("libtorrent"):
 else:
     print("Gatorrent.spec: WARNING libtorrent not in build env; "
           "bundle will run with torrent functionality disabled")
+
+# ffmpeg: yt-dlp needs it to merge separate video/audio streams and
+# extract MP3/WAV. Collect the build machine's ffmpeg binary into the
+# bundle root, where Main.ffmpeg_command() looks first. The DMG build
+# script refuses to build without it; a plain local build warns.
+_ffmpeg = os.environ.get("FFMPEG_BINARY") or shutil.which("ffmpeg")
+if _ffmpeg and os.path.isfile(_ffmpeg):
+    binaries.append((_ffmpeg, "."))
+    print("Gatorrent.spec: collecting ffmpeg from %s" % _ffmpeg)
+else:
+    print("Gatorrent.spec: WARNING ffmpeg not found; bundled media "
+          "merge/audio extraction will need a system ffmpeg")
 
 # Dedupe while keeping order (hooks may add the same files again;
 # PyInstaller also dedupes its TOC by destination).

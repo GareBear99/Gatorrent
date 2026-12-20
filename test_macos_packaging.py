@@ -157,7 +157,7 @@ for name, text in (("spec", spec), ("build_macos_app.sh", build),
 check("spec leaves signing to the stable-identity script",
       "codesign_identity=None" in spec)
 check("signing script uses stable identity + bundle id",
-      'codesign --force --deep --sign "$IDENTITY"' in sign
+      'codesign --force --deep --sign "${SIGN_ID:-$IDENTITY}"' in sign
       and '--identifier "$BUNDLE_ID"' in sign
       and sec.LOCAL_SIGNING_IDENTITY in sign)
 

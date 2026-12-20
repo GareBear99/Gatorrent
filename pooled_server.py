@@ -51,6 +51,7 @@ fallback, so signatures verify either way.
 from __future__ import annotations
 
 import hashlib
+import os
 import ipaddress
 import re
 import json
@@ -64,6 +65,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
+from typing import ClassVar
 
 # ---------------------------------------------------------------- Ed25519
 # RFC 8032 reference math, compact form. Keys are 32-byte seeds.
@@ -1026,6 +1028,7 @@ class PeerNode:
                  certificate: OwnerCertificate | None = None,
                  state_path: str | None = None,
                  public_host: str | None = None,
+                 public_port: int | None = None,
                  allow_loopback_earning: bool = False):
         # No owner mode exists in the client: the offline owner
         # signing identity must never be loaded as a peer identity.
@@ -1041,6 +1044,10 @@ class PeerNode:
         self._trusted_owner = trusted_owner
         self.pool_id = pool_id
         self.public_host = public_host
+        # External port when UPnP maps a different WAN port to the
+        # local listener. Announcements must name the reachable port,
+        # while address/self checks keep using the local listener.
+        self.public_port = int(public_port) if public_port else None
         # Drill/test harnesses simulating distinct remote peers on
         # loopback may opt in explicitly; the real client never does,
         # so same-machine Sybil loops earn zero in production.
@@ -1242,7 +1249,7 @@ class PeerNode:
         if host in ("0.0.0.0", "::", ""):
             host = "127.0.0.1"  # placeholder until a seed reports us
         self._own_announcement = make_announcement(
-            self.identity, host, self.port,
+            self.identity, host, self.public_port or self.port,
             self.pool_id, self.owner_epoch, ttl_seconds=ttl_seconds)
         return self._own_announcement
 
@@ -1510,10 +1517,17 @@ class PeerNode:
         return self
 
     def notify_address_changed(self, public_host: str | None = None,
-                               discovery_urls=()) -> list:
-        """Event hook for address/reachability change: re-announce once."""
+                               discovery_urls=(),
+                               public_port: int | None = None) -> list:
+        """Event hook for address/reachability change: re-announce once.
+
+        ``public_port=None`` leaves the mapped external port unchanged;
+        zero clears it back to the local listening port.
+        """
         if public_host:
             self.public_host = public_host
+        if public_port is not None:
+            self.public_port = int(public_port) or None
         self._own_announcement = None
         self._discovery_cache_at = 0.0
         return self.sync_https(discovery_urls) if discovery_urls else []
@@ -1822,9 +1836,130 @@ class PeerPool:
     _stats_snapshot: tuple | None = field(default=None, repr=False)
     _peer_ids: dict = field(default_factory=dict, repr=False)
     discovery_urls: tuple = ()
+    # Optional durable partial-fetch resume. Verified chunks are
+    # persisted under this directory and re-verified against the
+    # signed manifest on the next fetch; resumed bytes mint no new
+    # receipt/credit. None keeps the old in-memory-only behaviour.
+    resume_dir: str | None = None
+    last_fetch_resumed_bytes: int = 0
     _receipt_queue: list = field(default_factory=list, repr=False)
     _receipt_queue_since: float = field(default=0.0, repr=False)
     _receipt_lock: object = field(default_factory=threading.Lock, repr=False)
+
+
+    _resume_locks_guard = threading.Lock()
+    _resume_locks: ClassVar[dict] = {}
+
+    def _resume_paths(self, manifest: Manifest):
+        if not self.resume_dir or manifest.size > 512 * 1024 * 1024:
+            return None
+        fingerprint = sha256_hex(canonical(manifest.to_dict()))
+        stem = sha256_hex(
+            f"{manifest.job_id}:{manifest.file_sha256}".encode())
+        base = os.path.join(self.resume_dir, stem)
+        return fingerprint, base + ".part", base + ".json"
+
+    def _resume_lock(self, path: str):
+        with PeerPool._resume_locks_guard:
+            return PeerPool._resume_locks.setdefault(
+                os.path.abspath(path), threading.Lock())
+
+    def _load_resume(self, manifest: Manifest, out: bytearray,
+                     done: list) -> int:
+        paths = self._resume_paths(manifest)
+        if not paths:
+            return 0
+        fingerprint, part_path, meta_path = paths
+        resumed = 0
+        with self._resume_lock(meta_path):
+            try:
+                with open(meta_path, "r", encoding="utf-8") as f:
+                    meta = json.load(f)
+                if (meta.get("version") != 1
+                        or meta.get("fingerprint") != fingerprint
+                        or meta.get("size") != manifest.size
+                        or meta.get("chunk_sha256")
+                        != list(manifest.chunk_sha256)
+                        or not isinstance(meta.get("done"), list)
+                        or len(meta["done"]) != len(done)
+                        or os.path.getsize(part_path) != manifest.size):
+                    return 0
+                with open(part_path, "rb") as f:
+                    for idx, was_done in enumerate(meta["done"]):
+                        if was_done is not True:
+                            continue
+                        start = idx * CHUNK
+                        length = min(CHUNK, manifest.size - start)
+                        f.seek(start)
+                        data = f.read(length)
+                        # Never trust the bitmap alone: a torn or
+                        # tampered partial file must not become data.
+                        if (len(data) == length
+                                and sha256_hex(data)
+                                == manifest.chunk_sha256[idx]):
+                            out[start:start + length] = data
+                            done[idx] = True
+                            resumed += length
+            except Exception:
+                return 0
+        return resumed
+
+    def _persist_resume_chunk(self, manifest: Manifest, idx: int,
+                              data: bytes, done: list) -> None:
+        paths = self._resume_paths(manifest)
+        if not paths:
+            return
+        fingerprint, part_path, meta_path = paths
+        with self._resume_lock(meta_path):
+            try:
+                os.makedirs(self.resume_dir, mode=0o700, exist_ok=True)
+                try:
+                    os.chmod(self.resume_dir, 0o700)
+                except OSError:
+                    pass
+                flags = os.O_RDWR | os.O_CREAT
+                fd = os.open(part_path, flags, 0o600)
+                try:
+                    if os.fstat(fd).st_size != manifest.size:
+                        os.ftruncate(fd, manifest.size)
+                    os.pwrite(fd, data, idx * CHUNK)
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                meta = {
+                    "version": 1,
+                    "fingerprint": fingerprint,
+                    "job_id": manifest.job_id,
+                    "size": manifest.size,
+                    "chunk_sha256": list(manifest.chunk_sha256),
+                    "done": [bool(x) for x in done],
+                    "updated_at": time.time(),
+                }
+                tmp = meta_path + ".tmp"
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                             0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(meta, f, separators=(",", ":"))
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, meta_path)
+            except Exception:
+                # Resume is an optimisation; a full disk or read-only
+                # state dir must not turn a verified fetch into a
+                # failure. The in-memory fetch continues honestly.
+                pass
+
+    def _clear_resume(self, manifest: Manifest) -> None:
+        paths = self._resume_paths(manifest)
+        if not paths:
+            return
+        _fingerprint, part_path, meta_path = paths
+        with self._resume_lock(meta_path):
+            for path in (part_path, meta_path, meta_path + ".tmp"):
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
 
     def _queue_receipt_publish(self, receipt):
         if not self.discovery_urls:
@@ -1944,6 +2079,7 @@ class PeerPool:
         window only stops latency wasting it."""
         receiver = receiver or self.receiver
         self.last_fetch_receipted_bytes = 0
+        self.last_fetch_resumed_bytes = 0
         full_sent: set = set()
         lock = threading.Lock()
         # At most 3 get RPCs in flight per peer: enough to hide
@@ -1955,6 +2091,8 @@ class PeerPool:
         # The old list + b"".join + slice held 3 whole-file copies.
         out = bytearray(manifest.size)
         done = [False] * len(manifest.chunk_sha256)
+        self.last_fetch_resumed_bytes = self._load_resume(
+            manifest, out, done)
 
         def gate_for(addr):
             with lock:
@@ -2077,10 +2215,13 @@ class PeerPool:
             start = idx * CHUNK
             out[start:start + len(data)] = data
             done[idx] = True
+            self._persist_resume_chunk(manifest, idx, data, done)
 
-        workers = max(1, min(window, len(done)))
+        missing = [(idx, want) for idx, want
+                   in enumerate(manifest.chunk_sha256) if not done[idx]]
+        workers = max(1, min(window, len(missing))) if missing else 1
         if workers == 1:
-            for idx, want in enumerate(manifest.chunk_sha256):
+            for idx, want in missing:
                 store(idx, fetch_chunk(idx, want))
         else:
             # Bounded submission window: a future per chunk up front
@@ -2088,7 +2229,7 @@ class PeerPool:
             from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 pending = {}
-                idx_iter = iter(enumerate(manifest.chunk_sha256))
+                idx_iter = iter(missing)
                 for _ in range(workers * 2):
                     try:
                         idx, want = next(idx_iter)
@@ -2114,6 +2255,7 @@ class PeerPool:
         data = bytes(out)
         if sha256_hex(data) != manifest.file_sha256:
             raise RuntimeError("reconstructed file hash mismatch")
+        self._clear_resume(manifest)
         return data
 
     def stats(self) -> dict:

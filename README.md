@@ -135,7 +135,7 @@ the pool, so the numbers are real, not self-reported.
 | Speed / siphon / loader fixes | ✅ Tested (speed ring 20/20, SoundCloud sets 27/27, loader fix 20/20 + smoke 10/10) |
 | Spotify | ⏳ Coming via spotdl (YouTube audio matched to Spotify metadata — not Spotify's own audio). Not implemented yet |
 | DINO / CROC / GAT on-chain | ⏳ In progress, deployment separately approved by Gary. Local economy only today |
-| Windows | ⚠️ Untested. macOS and Linux are the tested platforms |
+| Windows | ⚠️ Source launcher present (`setup.py` + `run.bat`); no tested Windows binary yet |
 
 ## Quick start
 
@@ -168,8 +168,10 @@ falls back to system `python3`.
 - **Linux** — install VLC and dev headers via your package manager, e.g.
   Ubuntu/Debian: `sudo apt-get install vlc python3-dev python3-pip`.
   yt-dlp must be on your `PATH`.
-- **Windows** — untested, and no Windows launcher is shipped yet. Do not
-  assume it works there.
+- **Windows** — `setup.py` and `run.bat` are the source setup/launcher
+  path, but there is no tested Windows binary yet. Do not assume a
+  packaged Windows build works until one is built and verified on
+  Windows.
 
 ## Documentation
 

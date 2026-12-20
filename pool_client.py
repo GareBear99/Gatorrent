@@ -63,6 +63,7 @@ import time
 from pooled_server import (Identity, Manifest, PeerNode, PeerPool,
                            fetch_discovery_bootstrap, load_trust_config,
                            peer_from_trust_config)
+from nat_port_mapping import UPnPPortMapper
 from pool_economy import EggQueue, SlotAllocator, extra_runoff_mbps
 from earning_ledger import (EarningLedger, live_connection_flow_mbps,
                             presence_rate_mb_per_hour,
@@ -92,8 +93,11 @@ POOL_FEEDING_DISCLOSURE = (
     "uses a minimal bootstrap (a discovery phone book and a "
     "static seed bundle) which sees your IP address; ordinary "
     "pool use does not contact it. There is no separate seeding "
-    "opt-in: feeding the pool is part of using Gatorrent. In "
-    "Settings you can lower the pool cap or stop pool feeding.")
+    "opt-in: feeding the pool is part of using Gatorrent. To make "
+    "your listening port reachable behind a home router, Gatorrent "
+    "may ask the router for a temporary UPnP port mapping; you can "
+    "turn that off in Settings. In Settings you can also lower the "
+    "pool cap or stop pool feeding.")
 DEFAULT_CAP_MBPS = 5.0          # Gary: 5 Mbps is the CAP, not the take
 DEFAULT_SIPHON_PERCENT = 2.0
 LEDGER_BATCH_SECONDS = 30.0  # min seconds between earning-ledger records
@@ -159,7 +163,8 @@ class PoolClient:
 
     def __init__(self, cfg: dict | None = None, data_dir: str | None = None,
                  trust_path: str | None = None, host: str = "0.0.0.0",
-                 port: int = 0, discovery_interval: float = 600.0):
+                 port: int = 0, discovery_interval: float = 600.0,
+                 allow_loopback_credit_for_drill: bool = False):
         cfg = cfg or {}
         # Inherent pool feeding (Gary, 2026-12-12): on by default
         # while using/downloading, disclosed at first use, bounded
@@ -171,6 +176,12 @@ class PoolClient:
         self.bootstrap_urls = list(cfg.get("bootstrap_urls") or [])
         self._allow_loopback_bootstrap = bool(
             cfg.get("allow_private_rendezvous_seeds", False))
+        # Test harnesses simulating distinct remote peers on loopback
+        # opt in through this constructor argument only. It is not a
+        # config key, so a shipped client cannot enable same-machine
+        # Sybil earning from settings/config.
+        self._allow_loopback_credit_for_drill = bool(
+            allow_loopback_credit_for_drill)
         self.cap_mbps = float(cfg.get("pool_cap_mbps", DEFAULT_CAP_MBPS))
         self.siphon_percent = float(cfg.get("siphon_percentage",
                                             DEFAULT_SIPHON_PERCENT))
@@ -189,6 +200,12 @@ class PoolClient:
         self.discovery_cache_seconds = float(cfg.get('discovery_cache_seconds', 1800.0))
         self._bootstrap_enabled = bool(cfg.get('discovery_bootstrap_enabled', False))
         self._bootstrap_url = cfg.get('discovery_bootstrap_url')
+        self.upnp_enabled = cfg.get("pool_upnp_enabled", True) is not False
+        self._upnp_mapper = None
+        self._upnp_mapping = None
+        self._upnp_status = "disabled" if not self.upnp_enabled else "pending"
+        self._upnp_stop = threading.Event()
+        self._upnp_thread = None
         self.peer: PeerNode | None = None
         self._started_at: float | None = None
         self._lock = threading.Lock()
@@ -255,7 +272,9 @@ class PoolClient:
                 self.bootstrap_urls = list(config.get('bootstrap_urls', []))
             self.peer = peer_from_trust_config(
                 identity, config, rate_bps=rate_bps, host=host, port=port,
-                state_path=state_path, auto_discover=False)
+                state_path=state_path, auto_discover=False,
+                allow_loopback_earning=(
+                    self._allow_loopback_credit_for_drill))
             self._prestarted = True  # peer_from_trust_config starts it
             self.trust_configured = True
             self._root_public = config["root_public"]
@@ -265,9 +284,11 @@ class PoolClient:
             # No pinned root shipped yet: trusts no owner signing
             # key, serves no pool content. Honest zero pool power
             # until Gary runs the offline admin init and ships trust.
-            self.peer = PeerNode(identity, trusted_owner=None,
-                                 rate_bps=rate_bps, host=host, port=port,
-                                 state_path=state_path)
+            self.peer = PeerNode(
+                identity, trusted_owner=None, rate_bps=rate_bps,
+                host=host, port=port, state_path=state_path,
+                allow_loopback_earning=(
+                    self._allow_loopback_credit_for_drill))
 
     def _restore_presence_day(self) -> None:
         bal = self.ledger.balances.get(self._ledger_peer_id(), {})
@@ -349,6 +370,7 @@ class PoolClient:
         if self.peer is not None and self._started_at is None:
             if not self._prestarted:
                 self.peer.start()
+            self._start_upnp()
             self.peer.start_auto_discovery(
                 self.seeds, interval=self.discovery_interval,
                 discovery_urls=self.discovery_urls)
@@ -359,6 +381,76 @@ class PoolClient:
                 threading.Thread(target=self._bootstrap_discovery,
                                  daemon=True).start()
         return self
+
+
+    def _start_upnp(self) -> None:
+        """Ask the LAN router for a temporary TCP mapping, off-thread.
+
+        Loopback/test listeners never touch the router. Failure is
+        recorded in stats and leaves direct-only behaviour unchanged;
+        success sets the announcement's external port and re-announces.
+        The mapping is renewed at half its lease and deleted on stop.
+        """
+        if not self.upnp_enabled or self.peer is None:
+            self._upnp_status = "disabled"
+            return
+        if self.peer.host in ("127.0.0.1", "::1", "localhost"):
+            self._upnp_status = "loopback"
+            return
+        self._upnp_stop.clear()
+        self._upnp_status = "pending"
+
+        def run():
+            mapper = UPnPPortMapper(timeout=2.0, lease_seconds=3600)
+            self._upnp_mapper = mapper
+            try:
+                mapping = mapper.map_tcp(self.peer.port)
+            except Exception:
+                self._upnp_status = "unavailable"
+                return
+            if self._upnp_stop.is_set():
+                mapper.delete(mapping)
+                return
+            self._upnp_mapping = mapping
+            self._upnp_status = "mapped"
+            try:
+                self.peer.notify_address_changed(
+                    mapping.external_ip, self.discovery_urls,
+                    public_port=mapping.external_port)
+            except Exception:
+                pass
+            while not self._upnp_stop.is_set():
+                lease = mapping.lease_seconds or 3600
+                if self._upnp_stop.wait(max(30.0, lease / 2.0)):
+                    break
+                try:
+                    mapping = mapper.renew(mapping)
+                    self._upnp_mapping = mapping
+                    self._upnp_status = "mapped"
+                    self.peer.notify_address_changed(
+                        mapping.external_ip, self.discovery_urls,
+                        public_port=mapping.external_port)
+                except Exception:
+                    self._upnp_status = "renewal_failed"
+                    break
+
+        self._upnp_thread = threading.Thread(
+            target=run, daemon=True, name="gatorrent-upnp")
+        self._upnp_thread.start()
+
+    def _stop_upnp(self) -> None:
+        self._upnp_stop.set()
+        mapping, self._upnp_mapping = self._upnp_mapping, None
+        if mapping is not None and self._upnp_mapper is not None:
+            try:
+                self._upnp_mapper.delete(mapping)
+            except Exception:
+                pass
+        if self.peer is not None:
+            self.peer.public_port = None
+            self.peer._own_announcement = None
+        if self._upnp_status == "mapped":
+            self._upnp_status = "stopped"
 
     def notify_address_changed(self, public_host=None):
         if self.peer is not None:
@@ -474,7 +566,12 @@ class PoolClient:
                                     pool_id=self.peer.pool_id,
                                     transfer_bucket=self.peer.bucket,
                                     self_address=self.address,
-                                    discovery_urls=tuple(self.discovery_urls))
+                                    discovery_urls=tuple(self.discovery_urls),
+                                    resume_dir=os.path.join(
+                                        self.data_dir,
+                                        "pool-fetch-resume"),
+                                    allow_loopback_credit=(
+                                        self._allow_loopback_credit_for_drill))
                     data = pool.fetch(manifest,
                                       receiver=self.peer.identity)
                     # Only bytes served by someone else earn
@@ -519,6 +616,7 @@ class PoolClient:
             self.credit(force=True)  # flush presence + verified deltas
         except Exception:
             pass
+        self._stop_upnp()
         if self.peer is not None and self._started_at is not None:
             try:
                 self.peer.stop()
@@ -732,6 +830,11 @@ class PoolClient:
         if self.peer is None:
             return {"pool_connected": False,
                     "pool_feeding_enabled": self.feeding_enabled,
+                    "pool_upnp_enabled": getattr(
+                        self, "upnp_enabled", True),
+                    "pool_upnp_status": getattr(
+                        self, "_upnp_status", "disabled"),
+                    "pool_upnp_external_port": None,
                     "pool_feeding": False,
                     "bootstrap_bundles": len(self.bootstrap_urls),
                     "pool_peers_online": 0, "pool_peers_known": 0,
@@ -772,6 +875,12 @@ class PoolClient:
         return {
             "pool_connected": self._presence_live(),
             "pool_feeding_enabled": self.feeding_enabled,
+            "pool_upnp_enabled": getattr(self, "upnp_enabled", True),
+            "pool_upnp_status": getattr(
+                self, "_upnp_status", "disabled"),
+            "pool_upnp_external_port": (
+                self._upnp_mapping.external_port
+                if getattr(self, "_upnp_mapping", None) else None),
             "pool_feeding": self._presence_live(),
             "trust_configured": self.trust_configured,
             "discovery_https_seeds": len(self.discovery_urls),
@@ -828,6 +937,12 @@ def start_pool_client(cfg: dict | None = None, **kw) -> PoolClient:
         client._pool_id = "gatorrent"
         client._owner_epoch = 0
         client._allow_loopback_bootstrap = False
+        client.upnp_enabled = True
+        client._upnp_mapper = None
+        client._upnp_mapping = None
+        client._upnp_status = "unavailable"
+        client._upnp_stop = threading.Event()
+        client._upnp_thread = None
         client.peer = None
         client._started_at = None
         client._lock = threading.Lock()

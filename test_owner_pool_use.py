@@ -73,7 +73,8 @@ if __name__ == "__main__":
             {"allow_private_rendezvous_seeds": True,
              "bootstrap_urls": [bundle]},
             data_dir=os.path.join(tmp, f"c{i}"), trust_path=trust2,
-            host="127.0.0.1", discovery_interval=0.5)
+            host="127.0.0.1", discovery_interval=0.5,
+            allow_loopback_credit_for_drill=True)
 
     c0, c1 = client(0), client(1)
     c0.start(); c1.start(); time.sleep(1.5)

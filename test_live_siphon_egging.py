@@ -91,7 +91,8 @@ if __name__ == "__main__":
                             "siphon_percentage": 2.0},
                            data_dir=os.path.join(tmp, f"client{i}"),
                            trust_path=trust_path, host="127.0.0.1",
-                           discovery_interval=0.5)
+                           discovery_interval=0.5,
+                           allow_loopback_credit_for_drill=True)
             c.start()
             clients.append(c)
             return c
@@ -99,7 +100,8 @@ if __name__ == "__main__":
         # Phase A: one client keeps the server up.
         c1 = make_client(1)
         time.sleep(0.8)
-        pool = PeerPool(receiver=receiver, certificate=None)
+        pool = PeerPool(receiver=receiver, certificate=None,
+                        allow_loopback_credit=True)
         found = pool.discover(seeds=[seed.address])
         check("user discovers the 1 connected client",
               c1.address in found)
@@ -171,7 +173,7 @@ if __name__ == "__main__":
         # doubles 5 -> 10 Mbps.
         c2 = make_client(2)
         time.sleep(0.8)
-        pool_b = PeerPool(receiver=receiver)
+        pool_b = PeerPool(receiver=receiver, allow_loopback_credit=True)
         found_b = pool_b.discover(seeds=[seed.address])
         check("user discovers both clients",
               c1.address in found_b and c2.address in found_b)
@@ -185,7 +187,7 @@ if __name__ == "__main__":
         # 5 Mbps production cap. Mechanism is identical; cap is scaled.
         scaled = data[:375_000]
         c3 = make_client(3, cap_mbps=0.5)
-        pool_c = PeerPool(receiver=receiver)
+        pool_c = PeerPool(receiver=receiver, allow_loopback_credit=True)
         pool_c.add_peer(c3.address)
         manifest_c, _ = make_manifest(owner, "scaled.bin", scaled)
         c3.peer.store_verified(manifest_c, scaled)

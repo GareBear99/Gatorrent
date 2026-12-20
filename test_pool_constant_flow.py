@@ -30,7 +30,8 @@ if __name__ == "__main__":
         c = PoolClient({"allow_private_rendezvous_seeds": True, **cfgkw},
                        data_dir=os.path.join(tmp, f"c{i}"),
                        trust_path=trust, host="127.0.0.1",
-                       discovery_interval=0.5)
+                       discovery_interval=0.5,
+                       allow_loopback_credit_for_drill=True)
         return c
 
     # Offline: flow 0, detects nobody

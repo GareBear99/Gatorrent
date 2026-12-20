@@ -1,5 +1,80 @@
 import sys, os, json, time, threading, subprocess, shutil, queue, glob, re, hashlib, random, string, traceback, urllib.parse, platform
 
+# Bundled yt-dlp dispatch. A frozen Gatorrent.app cannot rely on a
+# yt-dlp executable being on the user's PATH, and invoking the frozen
+# executable with "-m yt_dlp" would relaunch the GUI. Media code
+# therefore re-invokes this same executable with a private marker;
+# that child runs yt-dlp's own CLI and exits before Qt/GUI startup.
+_YTDLP_CHILD_MARKER = "--gatorrent-ytdlp"
+
+
+def _run_bundled_ytdlp_if_requested(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv or argv[0] != _YTDLP_CHILD_MARKER:
+        return None
+    try:
+        from yt_dlp import main as _ytdlp_main
+    except Exception as exc:
+        print(f"yt-dlp module unavailable: {exc}", file=sys.stderr)
+        return 1
+    try:
+        result = _ytdlp_main(argv[1:])
+    except SystemExit as exc:
+        return int(exc.code or 0) if isinstance(exc.code, int) else 1
+    return int(result or 0)
+
+
+if __name__ == "__main__":
+    _ytdlp_child_code = _run_bundled_ytdlp_if_requested()
+    if _ytdlp_child_code is not None:
+        raise SystemExit(_ytdlp_child_code)
+
+
+def ytdlp_command():
+    """Return argv prefix for yt-dlp, or [] when unavailable.
+
+    Prefer a real yt-dlp executable when present. Otherwise use the
+    bundled/importable yt_dlp module: through this executable's
+    private child marker when frozen, or ``python -m yt_dlp`` in a
+    source checkout.
+    """
+    exe = shutil.which("yt-dlp")
+    if exe:
+        return [exe]
+    try:
+        import importlib.util
+        if importlib.util.find_spec("yt_dlp") is None:
+            return []
+    except Exception:
+        return []
+    if getattr(sys, "frozen", False):
+        return [sys.executable, _YTDLP_CHILD_MARKER]
+    return [sys.executable, "-m", "yt_dlp"]
+
+
+def ffmpeg_command():
+    """Locate ffmpeg in the bundle first, then common install paths."""
+    candidates = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(os.path.join(meipass, "ffmpeg"))
+    candidates.append(os.path.join(
+        os.path.dirname(os.path.abspath(sys.executable)), "ffmpeg"))
+    found = shutil.which("ffmpeg")
+    if found:
+        candidates.append(found)
+    candidates.extend(["/opt/homebrew/bin/ffmpeg",
+                       "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"])
+    for candidate in candidates:
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def ytdlp_ffmpeg_args():
+    ffmpeg = ffmpeg_command()
+    return ["--ffmpeg-location", ffmpeg] if ffmpeg else []
+
 # WebEngine/Chromium flags must be in the environment before Qt imports
 # and before the first QWebEngineView spawns its renderer process.
 # Keep them minimal and non-contradictory: the previous late overwrite
@@ -234,7 +309,7 @@ def check_and_install_dependencies():
     for package, pip_name in optional_packages.items():
         try:
             if package == 'yt-dlp':
-                result = subprocess.run(['yt-dlp', '--version'],
+                result = subprocess.run(ytdlp_command() + ['--version'],
                                       capture_output=True, text=True, timeout=5)
                 if result.returncode == 0:
                     current_version = result.stdout.strip()
@@ -252,7 +327,7 @@ def check_and_install_dependencies():
                 print(f"✅ {package} - OK")
             elif package == 'ffmpeg':
                 # Check for ffmpeg binary
-                result = subprocess.run(['ffmpeg', '-version'],
+                result = subprocess.run([ffmpeg_command() or 'ffmpeg', '-version'],
                                       capture_output=True, text=True, timeout=5)
                 if result.returncode == 0:
                     version_line = result.stdout.split('\n')[0]
@@ -790,7 +865,7 @@ def _run_ytdlp_dump_json(url, extra_args=None, timeout=30):
     """Run `yt-dlp --dump-json --no-download` and return the
     CompletedProcess, or None if yt-dlp is missing or times out.
     Callers keep their own parsing / fallback logic unchanged."""
-    cmd = ["yt-dlp", "--dump-json", "--no-download"]
+    cmd = ytdlp_command() + ["--dump-json", "--no-download"]
     if extra_args:
         cmd.extend(extra_args)
     cmd.extend(["--", url])  # URL is data, never yt-dlp options
@@ -4330,6 +4405,19 @@ class VideoPlayerWindow(QtWidgets.QMainWindow):
         log_event("[VIDEO] Video player window closed and resources released")
 
 # ------------ Torrent Worker ------------
+# MP4 must contain both picture and sound. The old
+# best[ext=mp4]/mp4/best selector could choose a video-only AV1
+# format and deliver a silent file (measured 2026-12-20). Prefer a
+# combined MP4, then merge MP4 video + M4A audio, then any combined
+# format, and only then a merged/best fallback.
+YTDLP_MP4_FORMAT = (
+    "best[ext=mp4][acodec!=none][vcodec!=none]/"
+    "bestvideo[ext=mp4]+bestaudio[ext=m4a]/"
+    "best[acodec!=none][vcodec!=none]/"
+    "bestvideo+bestaudio/best"
+)
+
+
 class MediaWorker(QtCore.QThread):
     progress_update = QtCore.pyqtSignal(float, str, float, float, int)
     finished_signal = QtCore.pyqtSignal(object)
@@ -5455,13 +5543,13 @@ class MediaWorker(QtCore.QThread):
 
     def _build_download_command(self, item_url, download_dir, item_index, attempt_num):
         """Build yt-dlp command with age restriction bypass and retry-specific options"""
-        cmd = ['yt-dlp']
+        cmd = ytdlp_command() + ytdlp_ffmpeg_args()
 
         # Use the URL directly from the playlist file
         download_url = item_url
 
         # Basic options
-        cmd.extend(['--no-playlist', '--no-progress'])
+        cmd.extend(['--no-playlist', '--no-progress', '--continue'])
 
         # NOTE: no --cookies-from-browser / --age-limit here. An age
         # gate can only be passed with a signed-in account, and
@@ -5482,7 +5570,7 @@ class MediaWorker(QtCore.QThread):
 
         # Format selection with fallbacks
         if self.format == 'mp4':
-            cmd.extend(['-f', 'best[ext=mp4]/mp4/best'])
+            cmd.extend(['-f', YTDLP_MP4_FORMAT, '--merge-output-format', 'mp4'])
         elif self.format == 'mp3' or self.convert_to_wav:
             cmd.extend(['--extract-audio', '--audio-format', 'mp3', '--audio-quality', '0'])
         elif self.format == 'wav':
@@ -5816,7 +5904,7 @@ class MediaWorker(QtCore.QThread):
 
         try:
             # Build yt-dlp command for single item
-            cmd = ['yt-dlp']
+            cmd = ytdlp_command() + ytdlp_ffmpeg_args()
 
             # Format selection with proper priority handling
             # Priority: force_wav_override > format dropdown selection > default
@@ -5831,11 +5919,11 @@ class MediaWorker(QtCore.QThread):
                 log_event(f"[{self.platform.upper()}] Using MP3 audio extraction from settings")
             elif self.format == 'mp4':
                 # MP4 format selected in settings dropdown
-                cmd.extend(['-f', 'best[ext=mp4]/mp4/best'])
+                cmd.extend(['-f', YTDLP_MP4_FORMAT, '--merge-output-format', 'mp4'])
                 log_event(f"[{self.platform.upper()}] Using MP4 video format from settings")
             else:
                 # Fallback to MP4 if format not recognized
-                cmd.extend(['-f', 'best[ext=mp4]/mp4/best'])
+                cmd.extend(['-f', YTDLP_MP4_FORMAT, '--merge-output-format', 'mp4'])
                 log_event(f"[{self.platform.upper()}] Using fallback MP4 format (unknown format: {self.format})")
 
             # Create numbered filename with sanitized title - directly in download_dir
@@ -5856,7 +5944,7 @@ class MediaWorker(QtCore.QThread):
                 '--newline',
                 '--no-warnings',
                 '--no-playlist',  # Critical: don't process as playlist for individual downloads
-                '--no-part'       # Don't create .part files
+                '--continue'      # Resume a partial file across restarts
             ])
 
             # Get the URL to download - improved URL construction for playlists
@@ -5975,7 +6063,7 @@ class MediaWorker(QtCore.QThread):
             self._publish_progress(10, fallback_msg, 0, 0, 0)
 
             # Build fallback command with MP3 audio extraction
-            cmd = ['yt-dlp']
+            cmd = ytdlp_command() + ytdlp_ffmpeg_args()
             cmd.extend(['--extract-audio', '--audio-format', 'mp3', '--audio-quality', '0'])
 
             # Output template with improved numbering (matching main download)
@@ -6129,7 +6217,7 @@ class MediaWorker(QtCore.QThread):
             # Try ffmpeg first (most reliable)
             try:
                 subprocess.run([
-                    'ffmpeg', '-i', input_file, '-acodec', 'pcm_s16le',
+                    (ffmpeg_command() or 'ffmpeg'), '-i', input_file, '-acodec', 'pcm_s16le',
                     '-ar', '44100', '-y', output_file
                 ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600)
                 return True
@@ -6138,8 +6226,8 @@ class MediaWorker(QtCore.QThread):
 
             # Try using yt-dlp for conversion (fallback)
             try:
-                subprocess.run([
-                    'yt-dlp', '--extract-audio', '--audio-format', 'wav',
+                subprocess.run(ytdlp_command() + ytdlp_ffmpeg_args() + [
+                    '--extract-audio', '--audio-format', 'wav',
                     '--audio-quality', '0', '-o', output_file.replace('.wav', '.%(ext)s'),
                     '--', input_file
                 ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600)
@@ -6880,6 +6968,33 @@ _shared_torrent_session = SharedResource(
     _make_shared_torrent_session, name="libtorrent-session")
 
 
+
+_torrent_resume_manager = None
+_torrent_resume_manager_lock = threading.Lock()
+
+
+def _get_torrent_resume_manager():
+    """One state manager for fast-resume blobs (single writer thread)."""
+    global _torrent_resume_manager
+    if not TORRENT_STATE_MANAGER_AVAILABLE:
+        return None
+    app = globals().get("app_instance")
+    app_manager = getattr(app, "torrent_state_manager", None)
+    if app_manager is not None:
+        return app_manager
+    with _torrent_resume_manager_lock:
+        if _torrent_resume_manager is None:
+            _torrent_resume_manager = TorrentStateManager(
+                state_dir="torrent_states")
+        return _torrent_resume_manager
+
+
+def _torrent_resume_id(magnet, save_path) -> str:
+    """Stable, path-safe resume key for one source + destination."""
+    raw = f"{magnet}\0{os.path.abspath(str(save_path))}".encode()
+    return hashlib.sha256(raw).hexdigest()[:32]
+
+
 class TorrentWorker(QtCore.QThread):
     progress_update = QtCore.pyqtSignal(float, str, float, float, int)
     finished_signal = QtCore.pyqtSignal(object)
@@ -6915,7 +7030,7 @@ class TorrentWorker(QtCore.QThread):
             self._last_ui_published = (pct, state, down, up, peers)
             self._last_ui_publish_time = now
 
-    def __init__(self, magnet, save_path, seeding=True, speed_manager=None, force_recheck=False):
+    def __init__(self, magnet, save_path, seeding=True, speed_manager=None, force_recheck=False, state_manager=None):
         super().__init__()
         # S1 triple buffer: latest progress 5-tuple (pct, state, down, up, peers)
         self.progress_buffer = TripleBuffer()
@@ -6930,6 +7045,11 @@ class TorrentWorker(QtCore.QThread):
         self.last_progress_update = time.time()
         self.egg_speed_boost = 1.0  # Default no boost
         self.force_recheck_on_start = force_recheck  # Flag to force recheck when thread starts
+        self._state_manager = state_manager
+        self._resume_id = _torrent_resume_id(magnet, save_path)
+        self._resume_lock = threading.Lock()
+        self._last_resume_save = 0.0
+        self.fast_resume_loaded = False
 
         # Speed-ring boost state: the libtorrent rate limit currently
         # applied for an active GAT boost (bytes/sec, 0 = unlimited), and
@@ -6985,6 +7105,7 @@ class TorrentWorker(QtCore.QThread):
                 raise Exception("Unsupported URL or file type")
 
             self.atp.save_path = save_path
+            self.atp = self._load_fast_resume_params(self.atp)
             # Queued means queued: add paused + not auto-managed so
             # libtorrent cannot check/download/seed before a slot.
             # run() resumes when the worker actually starts.
@@ -7023,6 +7144,110 @@ class TorrentWorker(QtCore.QThread):
     _live_by_magnet = {}
     _live_lock = threading.Lock()
 
+
+    def _resume_manager(self):
+        if self._state_manager is None:
+            self._state_manager = _get_torrent_resume_manager()
+        return self._state_manager
+
+    def _load_fast_resume_params(self, atp):
+        """Return resume params when a matching blob exists.
+
+        A blob is trusted only for the same source/destination key,
+        the same save path, and (when both sides know it) the same
+        info-hash. Anything else falls back to libtorrent's normal
+        piece check rather than trusting stale have-pieces.
+        """
+        try:
+            manager = self._resume_manager()
+            if manager is None or not hasattr(lt, "read_resume_data"):
+                return atp
+            blob = manager.load_resume_data(self._resume_id)
+            if not blob:
+                return atp
+            resume_atp = lt.read_resume_data(blob)
+            resume_path = getattr(resume_atp, "save_path", "") or ""
+            if resume_path and os.path.abspath(resume_path) != os.path.abspath(str(self.save_path)):
+                log_event("[TORRENT] Fast-resume ignored: save path changed")
+                return atp
+            def _hashes(params):
+                try:
+                    hashes = params.info_hashes
+                    return {str(h) for h in (hashes.v1, hashes.v2)
+                            if str(h) and set(str(h)) != {"0"}}
+                except Exception:
+                    return set()
+            original_hashes, resume_hashes = _hashes(atp), _hashes(resume_atp)
+            if original_hashes and resume_hashes and not (
+                    original_hashes & resume_hashes):
+                log_event("[TORRENT] Fast-resume ignored: info-hash mismatch")
+                return atp
+            # Keep the freshly parsed source identity/trackers while
+            # taking have-pieces/file state from the resume blob.
+            resume_atp.save_path = self.save_path
+            if getattr(atp, "url", ""):
+                resume_atp.url = atp.url
+            if getattr(atp, "ti", None) is not None:
+                resume_atp.ti = atp.ti
+            try:
+                trackers = list(getattr(resume_atp, "trackers", []) or [])
+                for tracker in getattr(atp, "trackers", []) or []:
+                    if tracker not in trackers:
+                        trackers.append(tracker)
+                resume_atp.trackers = trackers
+            except Exception:
+                pass
+            self.fast_resume_loaded = True
+            log_event("[TORRENT] Fast-resume data loaded")
+            return resume_atp
+        except Exception as e:
+            log_event(f"[TORRENT] Fast-resume load failed, rechecking: {e}")
+            return atp
+
+    def _save_fast_resume(self, force=False) -> bool:
+        """Persist libtorrent fast-resume data, throttled unless forced."""
+        handle = getattr(self, "handle", None)
+        if handle is None:
+            return False
+        now = time.time()
+        if not force and now - self._last_resume_save < 30.0:
+            return False
+        with self._resume_lock:
+            if not force and time.time() - self._last_resume_save < 30.0:
+                return False
+            try:
+                manager = self._resume_manager()
+                if manager is None:
+                    return False
+                if hasattr(handle, "write_resume_data"):
+                    resume = handle.write_resume_data()
+                    if isinstance(resume, (bytes, bytearray)):
+                        blob = bytes(resume)
+                    elif hasattr(lt, "add_torrent_params") and isinstance(
+                            resume, lt.add_torrent_params):
+                        blob = lt.write_resume_data_buf(resume)
+                    else:
+                        # libtorrent Python bindings return the resume
+                        # entry dict here; read_resume_data consumes
+                        # its bencoded form.
+                        blob = lt.bencode(resume)
+                elif hasattr(handle, "save_resume_data"):
+                    # Older libtorrent only offers the async alert path;
+                    # do not consume shared-session alerts here, because
+                    # another worker could own the next alert.
+                    return False
+                else:
+                    return False
+                if not blob:
+                    return False
+                saved = manager.save_resume_data(self._resume_id, bytes(blob))
+                if saved:
+                    self._last_resume_save = time.time()
+                return bool(saved)
+            except Exception as e:
+                log_event(f"[TORRENT] Fast-resume save failed: {e}")
+                return False
+
     def _release_shared_session(self):
         """Remove this worker's handle and drop its session ref.
 
@@ -7031,6 +7256,7 @@ class TorrentWorker(QtCore.QThread):
         a later resume re-add cleanly instead of colliding with the
         stale handle.
         """
+        self._save_fast_resume(force=True)
         handle, self.handle = getattr(self, 'handle', None), None
         if handle is not None:
             try:
@@ -7106,6 +7332,7 @@ class TorrentWorker(QtCore.QThread):
         while self.running:
             try:
                 s = self.handle.status()
+                self._save_fast_resume()
                 down, up, peers = s.download_rate/1024, s.upload_rate/1024, s.num_peers
                 current_state = states[s.state]
 
@@ -7358,7 +7585,9 @@ class TorrentWorker(QtCore.QThread):
 
     def pause(self):
         try:
-            if self.handle: self.handle.pause()
+            if self.handle:
+                self.handle.pause()
+                self._save_fast_resume(force=True)
             log_event("[ACTION] Paused torrent")
         except Exception as e: log_event(f"[ERROR] Pause: {e}")
 
@@ -7367,6 +7596,7 @@ class TorrentWorker(QtCore.QThread):
         try:
             if self.handle:
                 self.handle.pause()
+                self._save_fast_resume(force=True)
             # Never session.pause(): the session is shared, pausing
             # it would pause every other torrent. This worker's
             # handle is removed below instead.
@@ -7779,6 +8009,18 @@ class SettingsDialog(QtWidgets.QDialog):
             min(5.0, max(0.1, float(app.cfg.get("pool_cap_mbps", 5.0)))))
         pool_cap_row.addWidget(self.pool_cap_spin)
         layout.addLayout(pool_cap_row)
+        self.pool_upnp_chk = QtWidgets.QCheckBox(
+            "Ask router for a temporary UPnP port mapping (pool reachability)")
+        self.pool_upnp_chk.setChecked(
+            app.cfg.get("pool_upnp_enabled", True) is not False)
+        self.pool_upnp_chk.setToolTip(
+            "When pool feeding is on, Gatorrent may ask your home "
+            "router to forward its pool listening port temporarily "
+            "so peers behind NAT can connect directly. The mapping "
+            "is renewed while Gatorrent runs and deleted when it "
+            "stops. Uncheck to disable UPnP; peers may then be "
+            "unable to reach you to serve. Takes effect on next launch.")
+        layout.addWidget(self.pool_upnp_chk)
 
         # YouTube download format with enhanced description
         youtube_row = QtWidgets.QHBoxLayout()
@@ -12275,6 +12517,8 @@ class SettingsDialog(QtWidgets.QDialog):
         self.app.cfg.pop("pool_opt_in", None)
         self.app.cfg.pop("pool_peer_serving_consent", None)
         self.app.cfg["pool_cap_mbps"]=float(self.pool_cap_spin.value())
+        if hasattr(self, "pool_upnp_chk"):
+            self.app.cfg["pool_upnp_enabled"]=self.pool_upnp_chk.isChecked()
         self.app.cfg["notifications_default"]=self.notif_chk.isChecked()
         self.app.cfg["sound_notifications"]=self.sound_chk.isChecked()
         if hasattr(self, "sys_notify_chk"):
@@ -15778,7 +16022,7 @@ class GatorrentApp(QtWidgets.QWidget):
 
         # Check yt-dlp version
         try:
-            version_result = subprocess.run(['yt-dlp', '--version'],
+            version_result = subprocess.run(ytdlp_command() + ['--version'],
                                            capture_output=True, text=True, timeout=5)
             if version_result.returncode == 0:
                 diagnosis += f"yt-dlp version: {version_result.stdout.strip()}\n"
@@ -16039,14 +16283,14 @@ class GatorrentApp(QtWidgets.QWidget):
             # Check if yt-dlp is available
 
             # Check if yt-dlp exists in PATH
-            if not shutil.which('yt-dlp'):
-                raise Exception("yt-dlp not found in PATH")
+            if not ytdlp_command():
+                raise Exception("yt-dlp executable/module not available")
 
             # Perf: cache the version check per process -- it spawned
             # yt-dlp on the GUI thread on every single add.
             global _ytdlp_version_cache
             if _ytdlp_version_cache is None:
-                result = subprocess.run(['yt-dlp', '--version'],
+                result = subprocess.run(ytdlp_command() + ['--version'],
                                       capture_output=True, text=True, timeout=10)
                 if result.returncode != 0:
                     raise Exception(f"yt-dlp version check failed: {result.stderr}")
@@ -16110,7 +16354,7 @@ class GatorrentApp(QtWidgets.QWidget):
                 elif platform == 'soundcloud':
                     # Check yt-dlp version for SoundCloud
                     try:
-                        version_result = subprocess.run(['yt-dlp', '--version'],
+                        version_result = subprocess.run(ytdlp_command() + ['--version'],
                                                        capture_output=True, text=True, timeout=5)
                         current_version = version_result.stdout.strip() if version_result.returncode == 0 else "Unknown"
                     except:

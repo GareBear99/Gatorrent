@@ -41,14 +41,14 @@ def main():
     w = SingleAdWindow(local)
     seq = [w.next_creative()["id"] for _ in range(5)]
     ok("local rotation deterministic inside single window",
-       seq == ["house-pool", "house-eggs", "house-pool", "house-eggs", "house-pool"])
+       seq == [c["id"] for c in cfg["creatives"][:5]])
     ok("rotation/reopen ms from config", w.rotation_ms == 30000 and w.reopen_ms == 120000)
 
     # Synchronized: all clients same creative, flip together on boundary.
     sync = SingleAdWindow(cfg)  # default mode
     ok("default cycling is synchronized, footer anchor on",
        sync.cycling_mode == "synchronized" and sync.footer_enabled)
-    t0 = 30 * 1000  # exact boundary, rotation 30s, 2 creatives
+    t0 = 30 * 1000 * len(cfg["creatives"])  # exact boundary, rotation 30s
     ok("synchronized: every client same creative in a window",
        sync.creative_at(t0 + 1, client_id="alice")["id"]
        == sync.creative_at(t0 + 29, client_id="bob")["id"] == "house-pool")
@@ -64,11 +64,12 @@ def main():
     stag_cfg["client_cycling"] = {"mode": "staggered"}
     stag = SingleAdWindow(stag_cfg)
     seen = {stag.creative_at(t0 + 30 * i, client_id="alice")["id"]
-            for i in range(4)}
-    ok("staggered client cycles through all creatives", len(seen) == 2)
+            for i in range(len(cfg["creatives"]))}
+    ok("staggered client cycles through all creatives",
+       seen == {c["id"] for c in cfg["creatives"]})
     offsets = {stag.creative_at(t0, client_id=f"client-{i}")["id"]
                for i in range(40)}
-    ok("staggered clients spread across creatives", len(offsets) == 2)
+    ok("staggered clients spread across creatives", len(offsets) > 1)
 
     # Old config without the new sections still loads, defaults filled.
     old = copy.deepcopy(DEFAULT_CONFIG)

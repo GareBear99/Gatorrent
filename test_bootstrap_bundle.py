@@ -74,7 +74,8 @@ if __name__ == "__main__":
                         "bootstrap_urls": [bundle_dir] if i == 0 else []},
                        data_dir=os.path.join(tmp, f"c{i}"),
                        trust_path=trust, host="127.0.0.1",
-                       discovery_interval=0.5)
+                       discovery_interval=0.5,
+                       allow_loopback_credit_for_drill=True)
         c.start(); clients.append(c)
     time.sleep(1.2)
     check("owner signing key absent from rendezvous",

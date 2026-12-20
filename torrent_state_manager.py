@@ -5,6 +5,7 @@ Persists torrent states and auto-resumes on restart
 """
 
 import json
+import re
 import os
 import queue as _queue
 import threading
@@ -348,10 +349,17 @@ class TorrentStateManager:
             peers=peers
         )
     
+    def _resume_file(self, torrent_id: str) -> Path:
+        """Resume path for a torrent id, refusing path traversal."""
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}",
+                            str(torrent_id)) or ".." in str(torrent_id):
+            raise ValueError("unsafe torrent id for resume data")
+        return self.resume_data_dir / f"{torrent_id}.resume"
+
     def save_resume_data(self, torrent_id: str, resume_data: bytes):
         """Save libtorrent resume data for fast resume (atomic tmp+rename)"""
         try:
-            resume_file = self.resume_data_dir / f"{torrent_id}.resume"
+            resume_file = self._resume_file(torrent_id)
             tmp_file = self.resume_data_dir / f"{torrent_id}.resume.tmp"
             with open(tmp_file, 'wb') as f:
                 f.write(resume_data)
@@ -368,7 +376,7 @@ class TorrentStateManager:
     def load_resume_data(self, torrent_id: str) -> Optional[bytes]:
         """Load libtorrent resume data"""
         try:
-            resume_file = self.resume_data_dir / f"{torrent_id}.resume"
+            resume_file = self._resume_file(torrent_id)
             if resume_file.exists():
                 with open(resume_file, 'rb') as f:
                     return f.read()
@@ -396,7 +404,10 @@ class TorrentStateManager:
             for torrent_id in to_remove:
                 self.remove_torrent(torrent_id)
                 # Also remove resume data
-                resume_file = self.resume_data_dir / f"{torrent_id}.resume"
+                try:
+                    resume_file = self._resume_file(torrent_id)
+                except ValueError:
+                    continue
                 if resume_file.exists():
                     resume_file.unlink()
             

@@ -53,7 +53,7 @@ check("permission rows cover downloads/pool/notifications/updates",
 # --- build script: stable identity, never ad-hoc ---
 script = open("scripts/build_macos_local.sh").read()
 check("build script signs with stable identity + bundle id",
-      'codesign --force --deep --sign "$IDENTITY"' in script
+      'codesign --force --deep --sign "${SIGN_ID:-$IDENTITY}"' in script
       and '--identifier "$BUNDLE_ID"' in script
       and sec.LOCAL_SIGNING_IDENTITY in script
       and sec.BUNDLE_ID in script)

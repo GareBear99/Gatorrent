@@ -79,7 +79,8 @@ if __name__ == "__main__":
     for i in range(2):
         c = PoolClient({"allow_private_rendezvous_seeds": True},
                        data_dir=os.path.join(tmp, f"c{i}"), trust_path=trust2,
-                       host="127.0.0.1", discovery_interval=0.5)
+                       host="127.0.0.1", discovery_interval=0.5,
+                       allow_loopback_credit_for_drill=True)
         c.start(); clients.append(c)
     time.sleep(1.2)
     owner = load_seed(os.path.join(owner_dir, "owner-seed.txt"))

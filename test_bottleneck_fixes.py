@@ -48,8 +48,10 @@ peers = []
 try:
     for _ in range(3):
         peers.append(ps.PeerNode(ps.Identity(), trusted_owner=owner.id,
-                                 rate_bps=50_000_000).start())
-    pool = ps.PeerPool(receiver=ps.Identity(), peers=[p.address for p in peers])
+                                 rate_bps=50_000_000,
+                                 allow_loopback_earning=True).start())
+    pool = ps.PeerPool(receiver=ps.Identity(), peers=[p.address for p in peers],
+                       allow_loopback_credit=True)
     data = os.urandom(2_000_000)
     m, _ = admin.make_manifest(owner, "big.bin", data)
     for p in peers:
