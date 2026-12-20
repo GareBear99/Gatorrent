@@ -38,11 +38,13 @@ if __name__ == "__main__":
 
     # Manifest signed offline by admin; users retain server-verified
     # bytes and serve them; a user fetches verified; credit moves.
-    pool = PeerPool(receiver=Identity())
+    pool = PeerPool(receiver=Identity(), allow_loopback_credit=True)  # drill
     for c in clients: pool.add_peer(c.address)
     data = os.urandom(300_000)
     manifest, _ = make_manifest(owner, "test.bin", data)
-    for c in clients: c.peer.store_verified(manifest, data)
+    for c in clients:
+        c.peer.allow_loopback_earning = True  # drill: distinct peers on loopback
+        c.peer.store_verified(manifest, data)
     got = pool.fetch(manifest)
     check("user fetch through client peers exact", got == data)
     served = sum(c.stats()["verified_bytes_served"] for c in clients)

@@ -27,9 +27,10 @@ def main():
     # Offline signer only: signs locally, never runs a client/peer.
     owner = Identity()
     receiver = Identity()
-    peers = [PeerNode(Identity(), trusted_owner=owner.id).start()
+    peers = [PeerNode(Identity(), trusted_owner=owner.id,
+                      allow_loopback_earning=True).start()  # drill: distinct peers simulated on loopback
              for _ in range(3)]
-    pool = PeerPool(receiver=receiver)
+    pool = PeerPool(receiver=receiver, allow_loopback_credit=True)  # drill
     for p in peers:
         pool.add_peer(p.address)
     payload = bytes(range(256)) * 2000          # 512,000 bytes, 8 chunks

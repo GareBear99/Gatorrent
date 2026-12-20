@@ -1025,7 +1025,8 @@ class PeerNode:
                  pool_id: str = "gatorrent",
                  certificate: OwnerCertificate | None = None,
                  state_path: str | None = None,
-                 public_host: str | None = None):
+                 public_host: str | None = None,
+                 allow_loopback_earning: bool = False):
         # No owner mode exists in the client: the offline owner
         # signing identity must never be loaded as a peer identity.
         # Refuse construction rather than running a special owner
@@ -1040,6 +1041,10 @@ class PeerNode:
         self._trusted_owner = trusted_owner
         self.pool_id = pool_id
         self.public_host = public_host
+        # Drill/test harnesses simulating distinct remote peers on
+        # loopback may opt in explicitly; the real client never does,
+        # so same-machine Sybil loops earn zero in production.
+        self.allow_loopback_earning = allow_loopback_earning
         # With a pinned root, the trusted owner is whatever the highest
         # root-signed certificate says — resettable without the user.
         self.trust = (TrustState(root_public, pool_id, state_path, certificate)
@@ -1069,7 +1074,9 @@ class PeerNode:
         # of every waiter polling at the same refill instant.
         self._cap_waiters: dict[tuple[str, int], float] = {}
         self.served_bytes_by_job: dict[str, int] = {}
-        self.stats = {"put": 0, "get": 0, "rejected": 0, "bytes_served": 0}
+        self.stats = {"put": 0, "get": 0, "rejected": 0, "bytes_served": 0,
+                      "bytes_served_non_earning": 0,
+                      "self_serve_credit_rejected": 0}
         self._conn_cap = threading.BoundedSemaphore(64)
         # Storage bound: an opted-in client contributes a capped
         # slice, not unbounded RAM. Expired jobs are evicted first.
@@ -1091,7 +1098,7 @@ class PeerNode:
                         _send(self.request, resp)
                     except Exception:
                         if charge:
-                            job, nbytes = charge
+                            job, nbytes = charge[0], charge[1]
                             with node._serve_lock:
                                 node.served_bytes_by_job[job] = max(
                                     0, node.served_bytes_by_job.get(job, 0)
@@ -1101,7 +1108,13 @@ class PeerNode:
                     if charge:
                         with node._serve_lock:
                             node.stats["get"] += 1
-                            node.stats["bytes_served"] += charge[1]
+                            # bytes_served is EARNING served bytes only:
+                            # authenticated distinct receiver, not a
+                            # self/loopback loop. Non-earning delivery
+                            # is counted separately and mints nothing.
+                            key = ("bytes_served" if charge[2]
+                                   else "bytes_served_non_earning")
+                            node.stats[key] += charge[1]
                 except Exception:
                     node.stats["rejected"] += 1
                 finally:
@@ -1358,9 +1371,8 @@ class PeerNode:
     def sync_https(self, urls=(), timeout: float = 10.0) -> list:
         """One combined announce+list request per HTTPS discovery seed.
 
-        Combining both directions is the quota design: one request for
-        an event-driven bootstrap sync, not separate announce and list
-        requests and never a periodic heartbeat. The Worker is an untrusted phone
+        Combining both directions is the quota design: one request per
+        sync, not separate announce and list requests. The Worker is an untrusted phone
         book; owner certificates and announcements are verified here
         exactly as on the TCP rendezvous path. Response size, peer
         count, certificate epoch, expiry, and announcement hosts are
@@ -1461,11 +1473,19 @@ class PeerNode:
         return sorted(set(found))
 
     def start_auto_discovery(self, seeds=(), interval: float = 60.0,
-                             discovery_urls=()):
-        """TCP/gossip loop only. HTTPS discovery is event-driven:
-        announce once at start, again only on address/reachability
-        change or on-demand work near record expiry. There is no
-        periodic HTTPS heartbeat loop by design."""
+                             discovery_urls=(),
+                             https_refresh_seconds: float = 600.0):
+        """TCP/gossip loop plus bounded HTTPS presence refresh.
+
+        The website counts a client active only if it announced in
+        the last 30 minutes, so announcing once at start made every
+        long-running client age out and the site read "no one
+        detected" while the app was open. A running pool client
+        therefore re-announces every 10 minutes (6 requests/hour,
+        Durable Object only, no KV). This is ordinary peer presence
+        for a user client; the owner never runs a client and has no
+        heartbeat. Closing the app stops it and the client honestly
+        ages out of the active window."""
         def loop():
             while not self._discovery_stop.is_set():
                 try:
@@ -1476,11 +1496,17 @@ class PeerNode:
                 self._discovery_stop.wait(interval)
         threading.Thread(target=loop, daemon=True).start()
         if discovery_urls:
-            # One bootstrap sync at start, in background so startup and
-            # UI never wait on the Worker. No timer is created.
-            threading.Thread(target=self.sync_https,
-                             args=(tuple(discovery_urls),),
-                             daemon=True).start()
+            # Bootstrap sync at start, then presence refresh while
+            # running, in background so startup/UI never wait.
+            def https_loop():
+                while not self._discovery_stop.is_set():
+                    try:
+                        self.sync_https(tuple(discovery_urls))
+                    except Exception:
+                        pass
+                    self._discovery_stop.wait(
+                        max(1.0, float(https_refresh_seconds)))
+            threading.Thread(target=https_loop, daemon=True).start()
         return self
 
     def notify_address_changed(self, public_host: str | None = None,
@@ -1639,6 +1665,33 @@ class PeerNode:
             self.stats["put"] += 1
             return {"ok": True, "peer": self.identity.id}
         if op == "get":
+            # Causal anti-self-serving: the receiver must prove it is
+            # the distinct party named in the request by signing it.
+            # An unauthenticated receiver field let a client serve
+            # itself while claiming somebody else received the bytes
+            # and farm serve-side DINO. Delivery to yourself still
+            # works (one-user case) but earns exactly zero.
+            receiver = req.get("receiver") or ""
+            nonce = req.get("nonce") or ""
+            proof = {"op": "get-request", "job_id": manifest.job_id,
+                     "chunk_index": idx, "sender": self.identity.id,
+                     "receiver": receiver, "nonce": nonce}
+            if not (isinstance(receiver, str)
+                    and re.fullmatch(r"[0-9a-f]{64}", receiver)
+                    and 16 <= len(nonce) <= 128
+                    and Identity.verify(receiver, proof,
+                                        req.get("receiver_sig") or "")):
+                self.stats["rejected"] += 1
+                return {"ok": False, "error": "get not authenticated"}
+            source_host = client_address[0] if client_address else ""
+            source_ip = _ip_or_none(source_host)
+            earning = (receiver != self.identity.id
+                       and (self.allow_loopback_earning
+                            or not (source_ip is not None
+                                    and source_ip.is_loopback)))
+            if not earning:
+                with self._serve_lock:
+                    self.stats["self_serve_credit_rejected"] += 1
             data = self.store.get((manifest.job_id, idx))
             if data is None:
                 return {"ok": False, "error": "chunk not held"}
@@ -1690,7 +1743,7 @@ class PeerNode:
                             "bytes": len(data)}
             return {"ok": True, "peer": self.identity.id,
                     "sender_sig": self.identity.sign(sender_proof),
-                    "_pending_charge": (manifest.job_id, len(data)),
+                    "_pending_charge": (manifest.job_id, len(data), earning),
                     "data_bin": data}
         self.stats["rejected"] += 1
         return {"ok": False, "error": "unknown op"}
@@ -1765,6 +1818,7 @@ class PeerPool:
     # separate tiny presence accounting, not charged here.
     transfer_bucket: TokenBucket | None = None
     self_address: tuple | None = None
+    allow_loopback_credit: bool = False  # drill harnesses only
     _stats_snapshot: tuple | None = field(default=None, repr=False)
     _peer_ids: dict = field(default_factory=dict, repr=False)
     discovery_urls: tuple = ()
@@ -1934,12 +1988,21 @@ class PeerPool:
                                 "aggregate transfer cap wait exceeded")
                         reserved = True
                     try:
+                        sender_id = self._peer_id(addr)
                         with gate_for(addr):
                             nonce = uuid.uuid4().hex
+                            req_proof = {"op": "get-request",
+                                         "job_id": manifest.job_id,
+                                         "chunk_index": idx,
+                                         "sender": sender_id,
+                                         "receiver": receiver.id,
+                                         "nonce": nonce}
                             resp = self._rpc_manifest(
                                 addr, {"op": "get", "chunk_index": idx,
                                        "receiver": receiver.id,
-                                       "nonce": nonce},
+                                       "nonce": nonce,
+                                       "receiver_sig":
+                                           receiver.sign(req_proof)},
                                 manifest, full_sent, lock)
                     except Exception:
                         if reserved:
@@ -1975,11 +2038,17 @@ class PeerPool:
                                            resp.get("sender_sig") or ""):
                         self._mark(addr, False)  # unauthenticated sender
                         continue
-                    if resp["peer"] == receiver.id:
-                        # The sole holder is the receiver itself (the
-                        # one-connected-user case): deliver the verified
-                        # bytes, but mint no receipt/credit for moving
-                        # bytes to yourself.
+                    _src_ip = _ip_or_none(addr[0]) if addr else None
+                    if resp["peer"] == receiver.id or (
+                            not self.allow_loopback_credit
+                            and _src_ip is not None
+                            and _src_ip.is_loopback):
+                        # Self-serve / same-machine Sybil loop: the
+                        # holder is the receiver itself, or another
+                        # identity on this same machine (loopback).
+                        # Deliver the verified bytes, but mint no
+                        # receipt/credit: you cannot causally serve
+                        # your own work to yourself and earn.
                         self._mark(addr, True)
                         return data
                     body = {"job_id": manifest.job_id, "chunk_index": idx,
@@ -2119,7 +2188,8 @@ def demo() -> dict:
     the manifest signer here is a throwaway offline identity used
     only to sign, exactly as admin_publish.py signs locally."""
     signer = Identity()
-    peers = [PeerNode(Identity(), trusted_owner=signer.id).start()
+    peers = [PeerNode(Identity(), trusted_owner=signer.id,
+                      allow_loopback_earning=True).start()
              for _ in range(3)]
     try:
         payload = (b"Gatorrent pooled service: live pool first, "
@@ -2139,7 +2209,7 @@ def demo() -> dict:
         for peer in peers:
             peer.store_verified(manifest, payload)
         peers[0].stop()                  # a user goes offline mid-flight
-        pool = PeerPool(receiver=Identity())
+        pool = PeerPool(receiver=Identity(), allow_loopback_credit=True)
         for peer in peers[1:]:
             pool.add_peer(peer.address)
         fetched = pool.fetch(manifest)

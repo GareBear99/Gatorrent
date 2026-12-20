@@ -29,7 +29,7 @@ def check(name, cond, extra=""):
 
 def one_peer(rate_bps=5_000_000 / 8, delay_ms=0):
     owner, pid = Identity(), Identity()
-    node = PeerNode(pid, trusted_owner=owner.id, rate_bps=rate_bps).start()
+    node = PeerNode(pid, trusted_owner=owner.id, rate_bps=rate_bps, allow_loopback_earning=True).start()  # drill
     if delay_ms:
         orig = node._handle
 
@@ -37,7 +37,7 @@ def one_peer(rate_bps=5_000_000 / 8, delay_ms=0):
             time.sleep(delay_ms / 1000)
             return orig(req, client_address)
         node._handle = slow
-    pool = PeerPool(Identity())
+    pool = PeerPool(Identity(), allow_loopback_credit=True)  # drill
     pool.add_peer(node.address)
     return owner, node, pool
 
@@ -80,8 +80,14 @@ node.stop()
 owner, node, pool = one_peer(rate_bps=10 ** 12)
 m, _ = make_manifest(owner, "c.bin", data)
 node.store_verified(m, data)
+import uuid as _uuid
+_recv = Identity(); _nonce = _uuid.uuid4().hex
+_proof = {"op": "get-request", "job_id": m.job_id, "chunk_index": 0,
+          "sender": node.identity.id, "receiver": _recv.id, "nonce": _nonce}
 resp = _rpc(node.address, {"op": "get", "manifest_ref": m.job_id,
-                           "chunk_index": 0})
+                           "chunk_index": 0, "receiver": _recv.id,
+                           "nonce": _nonce,
+                           "receiver_sig": _recv.sign(_proof)})
 check("manifest_ref get ok, binary payload",
       resp.get("ok") and isinstance(resp.get("data_bin"), bytes)
       and "data_b64" not in resp)
@@ -112,7 +118,7 @@ pool2 = PeerPool(Identity())
 pool2.add_peer(node.address)
 # User-to-user put only: a known announced user peer places chunks.
 # The offline owner signing key never connects to put.
-seeder = PeerNode(Identity(), trusted_owner=owner.id).start()
+seeder = PeerNode(Identity(), trusted_owner=owner.id, allow_loopback_earning=True).start()  # drill
 node.known_peers[seeder.identity.id] = seeder.announcement()
 for idx, chunk in enumerate(chunks):
     resp = _rpc(node.address, {"op": "put", "manifest": manifest.to_dict(),

@@ -303,7 +303,13 @@ class EarningLedger:
 
     def record(self, peer, served=0, fetched=0, nonce=None,
                elapsed_s=None, presence_seconds=0.0,
-               presence_siphon_mb=0.0, presence_day=None):
+               presence_siphon_mb=0.0, presence_day=None,
+               counterparty=None):
+        # Anti-self-serving at the ledger boundary too: byte credit
+        # requires a distinct counterparty when one is named.
+        if (served or fetched) and counterparty is not None \
+                and counterparty == peer:
+            raise ValueError("self-serving earns nothing")
         with self._lock:
             return self._record(peer, served, fetched, nonce, elapsed_s,
                                 presence_seconds, presence_siphon_mb,

@@ -53,10 +53,10 @@ check("zero feed honest zeros",
 # Actual detected rate from a real local pool: user fetch, then
 # two snapshots; second snapshot rate reflects only new verified bytes.
 owner = Identity()
-peers = [PeerNode(Identity(), trusted_owner=owner.id).start()
+peers = [PeerNode(Identity(), trusted_owner=owner.id, allow_loopback_earning=True).start()  # drill
          for _ in range(3)]
 try:
-    pool = PeerPool(receiver=Identity())
+    pool = PeerPool(receiver=Identity(), allow_loopback_credit=True)  # drill
     for p in peers:
         pool.add_peer(p.address)
     payload = b"Gatorrent detected-rate proof. " * 4000
