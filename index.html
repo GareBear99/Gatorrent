@@ -5,8 +5,31 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Gatorrent — Torrent, YouTube &amp; SoundCloud downloader with a creature economy</title>
 <meta name="description" content="Gatorrent is a torrent client with YouTube and SoundCloud downloads, an integrated video player, and a creature economy: DINO is the coin, CROC is the token, GAT is governance.">
-<!-- Google AdSense (pub-ID-only wiring). Publisher: pub-5584590642779290. Anchor ads are enabled in the AdSense dashboard (Ads > Auto ads > Anchor ads > Bottom). No ad renders until the site is live and AdSense approves it, and there are no slot IDs yet — only Gary creating ad units in AdSense can supply them. -->
-<script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-5584590642779290" crossorigin="anonymous"></script>
+<!-- ============================================================
+     GOOGLE ADS SLOT -- INERT BY DEFAULT. DO NOT EDIT BLIND.
+     No Google tag is loaded and no publisher/slot ID exists in
+     this page until Gary activates it (steps in README.md):
+       1. In ad_portal.html: add a provider creative with id
+          "google-footer", enable Provider, export ad_config.json
+          beside this page (provider.enabled = true).
+       2. Fill GATORRENT_GOOGLE_ADS below with Gary's own approved
+          AdSense client + slot IDs and set enabled: true.
+          (IDs live ONLY here, never in ad_config.json -- the
+          portal validator rejects unknown/secret-like keys.)
+     Until BOTH switches are on, zero Google code loads and the
+     footer bar shows house ads. After activation, house ads
+     still show while Google loads, on no-fill/blocked/failed/
+     timeout, and again after the Google ad ends/closes; the
+     Google unit replaces the house bar only once it has filled.
+     ============================================================ -->
+<script>
+window.GATORRENT_GOOGLE_ADS = {
+  enabled: false,
+  client: "ca-pub-5584590642779290",
+  slot: "1059499320",
+  providerCreativeId: "google-footer"  // must match portal provider creative id
+};
+</script>
 <style>
   :root{
     --bg:#17171c;
@@ -127,12 +150,6 @@
   footer{
     border-top:1px solid var(--line);padding:32px 0 44px;text-align:center;color:var(--muted);font-size:14px;
   }
-  /* Footer anchor adbar — sticky bottom bar for the AdSense anchor ad. Transparent and collapsed when empty; AdSense fills it when an ad serves. */
-  .anchor-adbar{
-    position:fixed;left:0;right:0;bottom:0;z-index:1000;
-    display:flex;justify-content:center;align-items:center;
-    min-height:0;background:transparent;
-  }
   footer .links{margin-bottom:10px}
   footer .links a{margin:0 10px}
   @media (max-width:600px){
@@ -165,7 +182,7 @@
 <section>
   <div class="wrap">
     <h2>What it <span class="g">does</span></h2>
-    <p class="sub">One app for getting media and watching it. No ads, no paywall on the client itself.</p>
+    <p class="sub">One app for getting media and watching it. No paywall on the client itself.</p>
     <div class="grid">
       <div class="card">
         <h3><span class="ic">&#11015;</span> Torrents, for real</h3>
@@ -270,6 +287,88 @@
 
 <section>
   <div class="wrap">
+    <h2>Active <span class="g">pool</span></h2>
+    <p class="sub">Server connection &amp; bandwidth stats, detected from the pool itself &mdash; signed client announcements (active in the last 30 minutes) and receiver-signed segment receipts only. If no client has announced, or the feed goes stale, these read 0/stale. They are never estimated or invented.</p>
+<!-- Gatorrent public page: actual detected pool rates.
+     Polls the discovery worker's pool-stats feed (active clients from
+     signed announcements in the last 30 minutes; verified rate from
+     receiver-signed segment receipts; static page only reads sanitized
+     JSON), falling back to same-origin pool-stats.json.
+     No feed / stale feed = detected rates shown as 0/stale, never invented. -->
+<style>
+  .pool-live{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:14px;margin:18px 0}
+  .pool-live .stat{background:var(--card,#26262f);border:1px solid var(--line,#3a3a46);border-radius:14px;padding:18px}
+  .pool-live .num{font-size:30px;font-weight:800;color:var(--purple2,#a78bfa);line-height:1.1}
+  .pool-live .lbl{color:var(--muted,#a9a9b8);font-size:13px;margin-top:4px}
+  .pool-live-note{color:var(--muted,#a9a9b8);font-size:14px}
+</style>
+<div class="pool-live" id="pool-live">
+  <div class="stat"><div class="num" id="pool-client-connected">No</div>
+    <div class="lbl">Client connected on the pool (signed announcement, active in last 30 min)</div></div>
+  <div class="stat"><div class="num" id="pool-active-clients">0</div>
+    <div class="lbl">Active clients detected in the pool</div></div>
+  <div class="stat"><div class="num" id="pool-rate-current">0 Mbps</div>
+    <div class="lbl">Server pool bandwidth detected now (verified receipts)</div></div>
+  <div class="stat"><div class="num" id="pool-rate-avg">0 Mbps</div>
+    <div class="lbl">Verified pool rate, average since pool start</div></div>
+  <div class="stat"><div class="num" id="pool-siphon-rate">0 Mbps</div>
+    <div class="lbl">Siphon rate detected (fixed 2% of verified bandwidth)</div></div>
+  <div class="stat"><div class="num" id="pool-aggregate-cap">0 Mbps</div>
+    <div class="lbl">Aggregate cap (active clients &times; 5 Mbps cap &mdash; cap, not take)</div></div>
+  <div class="stat"><div class="num" id="pool-peer-rates">&mdash;</div>
+    <div class="lbl">Per-client detected rates (Mbps)</div></div>
+</div>
+<p class="pool-live-note" id="pool-live-note">Detecting pool feed&hellip;</p>
+<script>
+(function () {
+  var note = document.getElementById('pool-live-note');
+  function set(id, text) { document.getElementById(id).textContent = text; }
+  function fmt(n) { return (Math.round(n * 10000) / 10000).toString(); }
+  function render(feed) {
+    var age = (Date.now() - Date.parse(feed.generated_at)) / 1000;
+    var stale = !(age >= 0) || age > (feed.stale_after_seconds || 120);
+    var connected = !stale && feed.client_connected !== false && (feed.active_clients || 0) >= 1;
+    set('pool-client-connected', connected ? 'Yes' : 'No');
+    set('pool-active-clients', stale ? '0' : String(feed.active_clients || 0));
+    set('pool-rate-current', fmt(stale ? 0 : (feed.verified_mbps_current || 0)) + ' Mbps');
+    set('pool-rate-avg', fmt(stale ? 0 : (feed.verified_mbps_avg || 0)) + ' Mbps');
+    set('pool-siphon-rate', fmt(stale ? 0 : (feed.siphon_mbps_current || 0)) + ' Mbps');
+    set('pool-aggregate-cap', fmt(stale ? 0 : (feed.aggregate_cap_mbps || 0)) + ' Mbps');
+    set('pool-peer-rates', (!stale && feed.peer_rates_mbps && feed.peer_rates_mbps.length)
+      ? feed.peer_rates_mbps.map(fmt).join(' / ') : '—');
+    note.textContent = stale
+      ? 'No live pool feed detected right now — detected rates are 0. Last feed: '
+        + feed.generated_at + ' (' + feed.source + ').'
+      : 'Live detected rates from ' + feed.source + ', updated '
+        + feed.generated_at + '. Mbps = bytes/sec × 8 / 1,000,000, '
+        + 'from signed announcements and receiver-signed segment receipts only.';
+  }
+  var FEEDS = [
+    'https://garebear-gatorrent-discovery.admension.workers.dev/v1/pool-stats.json',
+    'pool-stats.json'
+  ];
+  function tryFeed(i) {
+    if (i >= FEEDS.length) {
+      render({ generated_at: new Date(0).toISOString(),
+               stale_after_seconds: 0,
+               source: 'pool feed not reachable' });
+      return;
+    }
+    fetch(FEEDS[i] + '?t=' + Date.now(), { cache: 'no-store' })
+      .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+      .then(render)
+      .catch(function () { tryFeed(i + 1); });
+  }
+  function poll() { tryFeed(0); }
+  poll();
+  setInterval(poll, 15000);
+})();
+</script>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
     <h2>Honest <span class="g">status</span></h2>
     <p class="sub">What is proven, what is being built, and what is not claimed. No fantasy numbers, no fake features.</p>
     <div class="status">
@@ -325,8 +424,303 @@
   </div>
 </footer>
 
-<!-- Footer anchor adbar (AdSense). Prep only: the AdSense script above is wired pub-ID-only (pub-5584590642779290). To show the anchor ad, enable Anchor ads (Bottom) in AdSense > Ads > Auto ads. No ad renders until the site is live and AdSense approves it. For a manual anchor unit instead, create a display ad unit in AdSense, then put this inside the div below (replacing YOUR_SLOT_ID): <ins class="adsbygoogle" style="display:block" data-ad-client="ca-pub-5584590642779290" data-ad-slot="YOUR_SLOT_ID" data-ad-format="anchor"></ins> and add (adsbygoogle = window.adsbygoogle || []).push({}); -->
-<div class="anchor-adbar" id="footer-anchor-adbar"></div>
+<!-- Gatorrent public page: popup footer anchor for the single ad window.
+     Gary's direction (2026-12-10): the portal manages this footer anchor
+     and the cycling of all the clients, not just the in-app window.
+     Drop this fragment into index.html before </body> and publish the
+     same ad_config.json the portal exports beside it (same origin).
+     It reads that one config: same creatives, same rotation, same
+     synchronized cycling as every desktop client (epoch-boundary flip),
+     popup after footer_anchor.show_after_seconds, close collapses and
+     reopens after reopen_after_close_seconds (0 = stay closed).
+     House fallback (Gary, 2026-12-10): the house messages show
+     whenever no ad from a provider is loaded and playing -- provider
+     off, still loading, no-fill, blocked, failed, timed out, or
+     ended. A provider integration (none wired yet) reports through
+     window.GatorrentAdProvider.beginLoad()/playing(id)/noFill(reason)/
+     ended(); only playing() replaces the house message, and the load
+     timeout falls back to house automatically. Missing/invalid config
+     = embedded house ads, never a broken page, never an unvalidated
+     creative: plain text via textContent only, https click URLs only,
+     no external scripts, no ad network. -->
+<style>
+  #gatorrent-footer-anchor{position:fixed;left:0;right:0;bottom:0;z-index:9999;
+    transform:translateY(110%);transition:transform .35s ease;
+    background:rgba(12,12,18,.96);color:#eee;border-top:1px solid #333;
+    box-shadow:0 -4px 18px rgba(0,0,0,.25);
+    display:flex;align-items:center;justify-content:center;text-align:center;
+    padding:10px 48px 10px 16px;font:13px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+  #gatorrent-footer-anchor.gfa-show{transform:translateY(0)}
+  #gatorrent-footer-anchor .gfa-text{color:#eee;text-decoration:none}
+  #gatorrent-footer-anchor a.gfa-text:hover{text-decoration:underline}
+  #gatorrent-footer-anchor .gfa-tag{position:absolute;left:8px;bottom:4px;
+    font-size:10px;color:#888;font-weight:700}
+  #gatorrent-footer-anchor .gfa-x{position:absolute;right:8px;top:8px;width:20px;
+    height:20px;border-radius:10px;background:#ff6b6b;color:#fff;border:0;
+    padding:0;font-size:10px;line-height:20px;cursor:pointer}
+  @media (max-width:640px){#gatorrent-footer-anchor{padding:10px 40px 16px 12px}}
+</style>
+<div id="gatorrent-footer-anchor" role="complementary" aria-label="Advertisement" hidden>
+  <span class="gfa-tag">&#127919; Ad</span>
+  <span class="gfa-text" id="gfa-creative"></span>
+  <button class="gfa-x" id="gfa-close" type="button" title="Close advertisement">&#10005;</button>
+</div>
+<script>
+(function () {
+  "use strict";
+  var HOUSE = { version: 1, enabled: true, rotation_seconds: 30,
+    reopen_after_close_seconds: 120,
+    footer_anchor: { enabled: true, show_after_seconds: 10, height_px: 80 },
+    client_cycling: { mode: "synchronized" },
+    provider: { enabled: false, load_timeout_seconds: 5 },
+    provider_creatives: [],
+    creatives: [
+      { id: "house-pool",
+        text: "Gatorrent pool: share 2% of verified bandwidth, earn eggs in-platform.",
+        click_url: "https://garebear99.github.io/Gatorrent/" },
+      { id: "house-eggs",
+        text: "Egging is live in-platform. Crypto comes after earned amounts validate.",
+        click_url: "https://garebear99.github.io/Gatorrent/" } ] };
+  var bar = document.getElementById("gatorrent-footer-anchor");
+  var slot = document.getElementById("gfa-creative");
+  var cfg = HOUSE, timer = null, reopenTimer = null, localIndex = -1;
+  // Provider state: house fallback shows in every state except a
+  // confirmed "playing". No provider wired yet = "off", house shows.
+  var providerState = "off", providerCreativeId = null,
+      providerDeadline = null, providerTimer = null;
+
+  function valid(c) {  // mirrors ad_portal.py; fail closed to house ads
+    if (!c || c.version !== 1 || typeof c.enabled !== "boolean") return false;
+    if (!Number.isInteger(c.rotation_seconds) ||
+        c.rotation_seconds < 15 || c.rotation_seconds > 300) return false;
+    if (!Number.isInteger(c.reopen_after_close_seconds) ||
+        c.reopen_after_close_seconds < 0 ||
+        c.reopen_after_close_seconds > 86400) return false;
+    var f = c.footer_anchor || {}, cy = c.client_cycling || {};
+    if (typeof f.enabled !== "boolean" ||
+        !Number.isInteger(f.show_after_seconds) ||
+        f.show_after_seconds < 0 || f.show_after_seconds > 3600 ||
+        !Number.isInteger(f.height_px) || f.height_px < 40 || f.height_px > 160)
+      return false;
+    if (["synchronized", "staggered", "local"].indexOf(cy.mode) < 0) return false;
+    var pv = c.provider || { enabled: false, load_timeout_seconds: 5 };
+    if (typeof pv.enabled !== "boolean" ||
+        !Number.isInteger(pv.load_timeout_seconds) ||
+        pv.load_timeout_seconds < 1 || pv.load_timeout_seconds > 60)
+      return false;
+    c.provider = pv;
+    if (!Array.isArray(c.provider_creatives)) c.provider_creatives = [];
+    if (c.provider_creatives.length > 20) return false;
+    if (!Array.isArray(c.creatives) || c.creatives.length < 1 ||
+        c.creatives.length > 20) return false;
+    var seen = {}, all = c.creatives.concat(c.provider_creatives);
+    for (var i = 0; i < all.length; i++) {
+      var x = all[i];
+      if (!x || !/^[A-Za-z0-9_-]{1,40}$/.test(x.id) || seen[x.id]) return false;
+      seen[x.id] = 1;
+      if (typeof x.text !== "string" || x.text.trim().length < 1 ||
+          x.text.trim().length > 140 || /[<>]/.test(x.text)) return false;
+      if (x.click_url !== "") {
+        if (typeof x.click_url !== "string" ||
+            x.click_url.indexOf("https://") !== 0 ||
+            /[\s<>"']/.test(x.click_url)) return false;
+        var host = x.click_url.slice(8).split("/")[0];
+        if (host.indexOf(".") < 0 || host.charAt(0) === "." ||
+            host.charAt(host.length - 1) === ".") return false;
+      }
+    }
+    return true;
+  }
+  function providerActive() {
+    if (providerState === "loading" && providerDeadline !== null &&
+        Date.now() >= providerDeadline) {
+      providerState = "timeout"; providerCreativeId = null;  // house fallback
+    }
+    return providerState === "playing" &&
+           cfg.provider.enabled && cfg.provider_creatives.length > 0;
+  }
+  function creativeNow() {
+    // House fallback unless a provider ad is confirmed playing.
+    if (providerActive()) {
+      if (providerCreativeId) {
+        for (var j = 0; j < cfg.provider_creatives.length; j++)
+          if (cfg.provider_creatives[j].id === providerCreativeId)
+            return cfg.provider_creatives[j];
+      }
+      var pw = Math.floor(Date.now() / 1000 / cfg.rotation_seconds);
+      return cfg.provider_creatives[pw % cfg.provider_creatives.length];
+    }
+    var list = cfg.creatives, mode = cfg.client_cycling.mode;
+    if (mode === "local") {
+      localIndex = (localIndex + 1) % list.length;
+      return list[localIndex];
+    }
+    // Synchronized (and staggered web visitors, who have no client id):
+    // same epoch window as every desktop client, so all flip together.
+    var win = Math.floor(Date.now() / 1000 / cfg.rotation_seconds);
+    return list[win % list.length];
+  }
+  function msUntilFlip() {
+    if (cfg.client_cycling.mode === "local") return cfg.rotation_seconds * 1000;
+    var now = Date.now() / 1000;
+    return Math.max(50, (cfg.rotation_seconds - (now % cfg.rotation_seconds)) * 1000);
+  }
+  function render() {
+    var c = creativeNow();
+    slot.textContent = "";
+    if (c.click_url) {
+      var a = document.createElement("a");
+      a.className = "gfa-text"; a.href = c.click_url;
+      a.rel = "noopener noreferrer"; a.textContent = c.text;
+      slot.appendChild(a);
+    } else {
+      slot.textContent = c.text;
+    }
+  }
+  function schedule() {
+    clearTimeout(timer);
+    timer = setTimeout(function () { render(); schedule(); }, msUntilFlip());
+  }
+  function show() {
+    if (!cfg.enabled || !cfg.footer_anchor.enabled) return;
+    bar.style.minHeight = cfg.footer_anchor.height_px + "px";
+    bar.hidden = false;
+    render(); schedule();
+    requestAnimationFrame(function () { bar.classList.add("gfa-show"); });
+  }
+  document.getElementById("gfa-close").addEventListener("click", function () {
+    bar.classList.remove("gfa-show");
+    clearTimeout(timer);
+    setTimeout(function () { bar.hidden = true; }, 400);
+    if (cfg.reopen_after_close_seconds > 0) {
+      clearTimeout(reopenTimer);
+      reopenTimer = setTimeout(show, cfg.reopen_after_close_seconds * 1000);
+    }
+  });
+  function start() {
+    if (cfg.enabled && cfg.footer_anchor.enabled)
+      setTimeout(show, cfg.footer_anchor.show_after_seconds * 1000);
+  }
+  // Provider integration point (none wired yet): only playing()
+  // replaces the house fallback; every other outcome keeps/shows it.
+  window.GatorrentAdProvider = {
+    beginLoad: function () {
+      if (!cfg.provider.enabled || !cfg.provider_creatives.length) {
+        providerState = "off"; return false;
+      }
+      providerState = "loading";  // house keeps showing while loading
+      providerDeadline = Date.now() +
+        cfg.provider.load_timeout_seconds * 1000;
+      clearTimeout(providerTimer);
+      providerTimer = setTimeout(function () {
+        if (providerState === "loading") {
+          providerState = "timeout"; providerCreativeId = null;
+          if (!bar.hidden) render();  // house fallback, never blank
+        }
+      }, cfg.provider.load_timeout_seconds * 1000);
+      return true;
+    },
+    playing: function (id) {
+      var ids = cfg.provider_creatives.map(function (x) { return x.id; });
+      if (!cfg.provider.enabled || (id && ids.indexOf(id) < 0)) return false;
+      providerState = "playing"; providerCreativeId = id || null;
+      providerDeadline = null; clearTimeout(providerTimer);
+      if (!bar.hidden) render();
+      return true;
+    },
+    noFill: function (reason) {  // no-fill / blocked / failed
+      providerState = ["no_fill", "blocked", "failed"].indexOf(reason) >= 0
+        ? reason : "no_fill";
+      providerCreativeId = null; providerDeadline = null;
+      clearTimeout(providerTimer);
+      if (!bar.hidden) render();  // house fallback shows
+      return providerState;
+    },
+    ended: function () { return this.noFill("no_fill"); },
+    state: function () { providerActive(); return providerState; }
+  };
+  fetch("ad_config.json?t=" + Date.now(), { cache: "no-store" })
+    .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+    .then(function (c) { if (valid(c)) cfg = c; start(); })
+    .catch(start);  // no config published yet: house ads, same cycling
+})();
+</script>
+
+<!-- Google footer unit loader (inert unless BOTH switches in the head
+     config block + ad_config.json provider are on; see README.md).
+     House fallback rule: the footer anchor above keeps showing house
+     ads during load and on every failure; this loader only swaps the
+     bar to Google after the unit reports filled, and swaps back to
+     house on no-fill/timeout/close. It reports through the fragment's
+     window.GatorrentAdProvider beginLoad/playing/noFill/ended API. -->
+<div id="gatorrent-google-footer" hidden
+     style="position:fixed;left:0;right:0;bottom:0;z-index:10000;
+            background:#fff;text-align:center"></div>
+<script>
+(function () {
+  "use strict";
+  var g = window.GATORRENT_GOOGLE_ADS || {};
+  if (!g.enabled || !g.client || !g.slot) return;  // inert: house ads show
+  fetch("ad_config.json?t=" + Date.now(), { cache: "no-store" })
+    .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+    .then(function (cfg) {
+      var pv = (cfg && cfg.provider) || {};
+      var ids = ((cfg && cfg.provider_creatives) || []).map(function (x) { return x.id; });
+      // Portal switch off, or creative not portal-approved: stay inert.
+      if (!pv.enabled || ids.indexOf(g.providerCreativeId) < 0) return;
+      if (!window.GatorrentAdProvider ||
+          !window.GatorrentAdProvider.beginLoad()) return;  // house keeps showing
+      var box = document.getElementById("gatorrent-google-footer");
+      var ins = document.createElement("ins");
+      ins.className = "adsbygoogle";
+      ins.style.display = "block";
+      ins.setAttribute("data-ad-client", g.client);
+      ins.setAttribute("data-ad-slot", g.slot);
+      ins.setAttribute("data-ad-format", "auto");
+      ins.setAttribute("data-full-width-responsive", "true");
+      box.appendChild(ins);
+      var s = document.createElement("script");
+      s.async = true;
+      s.crossOrigin = "anonymous";
+      s.src = "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client="
+        + encodeURIComponent(g.client);
+      var settled = false;
+      function fail(reason) {  // house fallback, never a blank bar
+        if (settled) return; settled = true;
+        box.hidden = true; box.textContent = "";
+        var bar = document.getElementById("gatorrent-footer-anchor");
+        if (bar) bar.style.visibility = "";
+        window.GatorrentAdProvider.noFill(reason);
+      }
+      s.onerror = function () { fail("failed"); };
+      s.onload = function () {
+        try { (window.adsbygoogle = window.adsbygoogle || []).push({}); }
+        catch (e) { fail("failed"); }
+      };
+      document.head.appendChild(s);
+      // AdSense display units expose no official playing callback;
+      // data-ad-status="filled" is the fill signal. Poll until the
+      // portal load timeout, then fall back to house.
+      var deadline = Date.now() + (pv.load_timeout_seconds || 5) * 1000;
+      (function poll() {
+        if (settled) return;
+        if (ins.getAttribute("data-ad-status") === "filled") {
+          settled = true;
+          if (window.GatorrentAdProvider.playing(g.providerCreativeId)) {
+            var bar = document.getElementById("gatorrent-footer-anchor");
+            if (bar) bar.style.visibility = "hidden";  // Google takes the bar
+            box.hidden = false;
+          } else { box.hidden = true; box.textContent = ""; }
+          return;
+        }
+        if (ins.getAttribute("data-ad-status") === "unfilled" ||
+            Date.now() >= deadline) { fail("no_fill"); return; }
+        setTimeout(poll, 250);
+      })();
+    })
+    .catch(function () { /* no config: inert, house ads show */ });
+})();
+</script>
 
 </body>
 </html>

@@ -31,10 +31,24 @@ website_linking_data/
 # PyInstaller output (Gatorrent.spec / scripts/build_macos_app.sh)
 build/
 dist/
-
 # Wallet config + disk images (added 2026-12-18 fresh-commit prep; not covered above)
 wallet_config.json
 *wallet*.json
 *.dmg
 *.pem
 *.key
+# Python
+*.py[cod]
+*$py.class
+*.so
+# Local runtime data — never commit these (keys, wallets, balances, test data)
+*.json
+*.db
+*.sqlite3
+# Virtual environments
+env/
+# macOS / Windows
+Thumbs.db
+# Local state
+downloads/
+media_list.txt
