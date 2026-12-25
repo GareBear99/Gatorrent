@@ -1,17 +1,25 @@
 # Gatorrent Changelog
 
-## Unreleased — 1.0.0 Alpha (not released; awaiting Gary)
+## 1.0.0 Alpha — released 2026-12-20 (macOS Intel)
 
+- Released as [`Gatorrent-V1.0.0-Alpha-macOS-Intel.dmg`](https://github.com/GareBear99/Gatorrent/releases/download/v1.0.0-alpha/Gatorrent-V1.0.0-Alpha-macOS-Intel.dmg)
+  (214,412,510 bytes, SHA-256 `f8a142407f25452d4173c904c704cc3d2d6ad9d6375a6fb1d979c706883ddd96`),
+  the exact artefact Gary approved. Intel Macs only; not Apple-notarized
+  yet. No Windows or Apple Silicon build; Linux runs from source.
+  Release page: https://github.com/GareBear99/Gatorrent/releases/tag/v1.0.0-alpha
+
+- Website finished 2026-12-25: download link, honest release/pool/crypto
+  status, support/privacy/terms, and ecosystem links on the landing page.
 - Pooled server with verified-receipt siphon: fixed 2% of verified
   bandwidth under a 5 Mbps per-client cap (the cap, not the take),
   egging credit in-platform (Pi model; crypto deployment deferred,
   supplies DINO 2,100,000 / CROC 21,000,000 / GAT 10,500,000).
 - Owner/root trust with root-signed monotonic epoch and forced reset;
-  public rendezvous seed and release still await Gary's host decision
-  and explicit approvals. Nothing is released.
+  Gary does not run a client in the pool as owner (no owner heartbeat,
+  port, or reporting path).
 - Ad portal: one ad window, house fallback always, desktop remote
-  ad-config refresh with last-good cache; AdSense on the public page
-  only, pending Gary's account steps and Google review.
+  ad-config refresh with last-good cache. The public page shows house
+  ads only; Google advertising is switched off there.
 - Browser home/dashboard direct pool detection, tutorial, updater
   (never auto-installs), notifications, downloads scrolling fixes.
 - Completeness pass 2026-12-12: removed fictional balances, invented

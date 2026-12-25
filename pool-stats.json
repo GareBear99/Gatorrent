@@ -1,6 +1,6 @@
 {
   "schema": "gatorrent-pool-stats/1",
-  "source": "no public seed/root yet; no clients detected",
+  "source": "static fallback — live pool feed unreachable; detected rates are 0",
   "generated_at": "2026-12-10T15:11:09Z",
   "stale_after_seconds": 120,
   "active_clients": 0,
@@ -14,5 +14,5 @@
   "siphon_mbps_current": 0.0,
   "verified_bytes_served": 0,
   "receipts": 0,
-  "trust_configured": false
+  "trust_configured": true
 }

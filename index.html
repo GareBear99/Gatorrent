@@ -4,11 +4,25 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Gatorrent — Torrent, YouTube &amp; SoundCloud downloader with a creature economy</title>
-<meta name="description" content="Gatorrent is a torrent client with YouTube and SoundCloud downloads, an integrated video player, and a creature economy: DINO is the coin, CROC is the token, GAT is governance.">
+<meta name="description" content="Download Gatorrent V1.0.0 Alpha for Intel Macs: torrent, YouTube and SoundCloud downloads, an integrated player, and a creature economy — DINO is the coin, CROC is the token, GAT is governance.">
+<link rel="canonical" href="https://garebear99.github.io/Gatorrent/">
+<meta name="theme-color" content="#17171c">
+<link rel="icon" type="image/png" href="favicon.png">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Gatorrent">
+<meta property="og:title" content="Gatorrent — Torrent, YouTube &amp; SoundCloud downloader with a creature economy">
+<meta property="og:description" content="V1.0.0 Alpha for Intel Macs. Torrents, YouTube and SoundCloud downloads, built-in player and browser, and the DINO / CROC / GAT creature economy.">
+<meta property="og:url" content="https://garebear99.github.io/Gatorrent/">
+<meta property="og:image" content="https://garebear99.github.io/Gatorrent/gatorrent-logo.png">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:title" content="Gatorrent — V1.0.0 Alpha for Intel Macs">
+<meta name="twitter:description" content="Torrent, YouTube and SoundCloud downloads with a creature economy. DINO is the coin, CROC is the token, GAT is governance.">
+<meta name="twitter:image" content="https://garebear99.github.io/Gatorrent/gatorrent-logo.png">
 <!-- ============================================================
      GOOGLE ADS SLOT -- INERT BY DEFAULT. DO NOT EDIT BLIND.
-     No Google tag is loaded and no publisher/slot ID exists in
-     this page until Gary activates it (steps in README.md):
+     No Google tag is loaded until Gary activates it. The
+     publisher/slot IDs below are present but inert while
+     enabled is false (activation steps in README.md):
        1. In ad_portal.html: add a provider creative with id
           "google-footer", enable Provider, export ad_config.json
           beside this page (provider.enabled = true).
@@ -151,7 +165,13 @@ window.GATORRENT_GOOGLE_ADS = {
     border-top:1px solid var(--line);padding:32px 0 44px;text-align:center;color:var(--muted);font-size:14px;
   }
   footer .links{margin-bottom:10px}
-  footer .links a{margin:0 10px}
+  footer .links{line-height:2.1}
+  footer .links a{margin:0 10px;white-space:nowrap}
+  .download-meta{color:var(--muted);font-size:14px;margin-top:14px;max-width:680px;margin-left:auto;margin-right:auto;overflow-wrap:anywhere}
+  .download-meta code{color:var(--purple-soft);font-size:12px}
+  .step code{overflow-wrap:anywhere}
+  .legal p{margin-bottom:10px}
+  .legal p:last-child{margin-bottom:0}
   @media (max-width:600px){
     h1{font-size:34px}
     header{padding:48px 0 40px}
@@ -163,18 +183,20 @@ window.GATORRENT_GOOGLE_ADS = {
 
 <header>
   <div class="wrap">
-    <img class="logo" src="https://raw.githubusercontent.com/GareBear99/gatorrent/main/Art/GaTorrent.png" alt="Gatorrent logo">
+    <img class="logo" src="gatorrent-logo.png" width="120" height="120" alt="Gatorrent logo">
     <h1>Gator<span class="g">rent</span></h1>
     <p class="tagline">A torrent client with <b>YouTube</b> and <b>SoundCloud</b> downloads, an integrated video player, and a creature economy. <b>DINO</b> is the coin, <b>CROC</b> is the token, <b>GAT</b> is governance.</p>
     <div class="cta-row">
-      <a class="btn btn-primary" href="https://github.com/GareBear99/gatorrent">Get it on GitHub</a>
-      <a class="btn btn-ghost" href="https://github.com/GareBear99/gatorrent#readme">Read the README</a>
+      <a class="btn btn-primary" href="https://github.com/GareBear99/Gatorrent/releases/download/v1.0.0-alpha/Gatorrent-V1.0.0-Alpha-macOS-Intel.dmg">Download for macOS (Intel) &mdash; V1.0.0 Alpha</a>
+      <a class="btn btn-ghost" href="https://github.com/GareBear99/Gatorrent/releases/tag/v1.0.0-alpha">Release notes</a>
+      <a class="btn btn-ghost" href="https://github.com/GareBear99/Gatorrent">GitHub</a>
     </div>
+    <p class="download-meta">214,412,510 bytes (about 214 MB) &middot; Intel Macs only &middot; alpha, not Apple-notarized yet, so macOS may warn on first open &middot; SHA-256 <code>f8a142407f25452d4173c904c704cc3d2d6ad9d6375a6fb1d979c706883ddd96</code></p>
     <div class="pill-row">
       <span class="pill"><b>Torrents</b> &middot; magnet + .torrent</span>
       <span class="pill"><b>YouTube</b> &middot; singles + playlists</span>
       <span class="pill"><b>SoundCloud</b> &middot; tracks + sets</span>
-      <span class="pill"><b>macOS + Linux</b> &middot; Windows untested</span>
+      <span class="pill"><b>macOS Intel DMG</b> &middot; Linux from source &middot; Windows &amp; Apple Silicon not built yet</span>
     </div>
   </div>
 </header>
@@ -182,7 +204,7 @@ window.GATORRENT_GOOGLE_ADS = {
 <section>
   <div class="wrap">
     <h2>What it <span class="g">does</span></h2>
-    <p class="sub">One app for getting media and watching it. No paywall on the client itself.</p>
+    <p class="sub">One app for getting media and watching it. No paywall on the client itself. The Intel Mac download is ready to open; running from source is the path for Linux and developers.</p>
     <div class="grid">
       <div class="card">
         <h3><span class="ic">&#11015;</span> Torrents, for real</h3>
@@ -215,7 +237,7 @@ window.GATORRENT_GOOGLE_ADS = {
 <section>
   <div class="wrap">
     <h2>How <span class="g">easy</span> is it?</h2>
-    <p class="sub">Open it, add a link, it downloads. No account, no setup, nothing to learn. Here is what that looks like, step by step. Screenshots are from Gatorrent V1.0.0 Alpha running on a Mac.</p>
+    <p class="sub">Open it, add a link, it downloads. On an Intel Mac there is no account and nothing to set up first; the source version needs Python, VLC, yt-dlp and ffmpeg installed. Here is what that looks like, step by step. Screenshots are from Gatorrent V1.0.0 Alpha running on a Mac.</p>
     <div class="shots">
       <figure>
         <img src="screenshots/05-fresh-launch.png" alt="Gatorrent at first launch — empty queue and welcome screen">
@@ -266,7 +288,7 @@ window.GATORRENT_GOOGLE_ADS = {
         <span class="sym">DINO</span>
         <h3>Dino</h3>
         <div class="role">The coin</div>
-        <p>Earned by seeding and uploading. DINO is the main one &mdash; treated as the coin. Token-first on Base; DINO gets its own chain and becomes a real coin later, if it takes off.</p>
+        <p>Earned by seeding and uploading. DINO is the main one &mdash; treated as the coin. Token-first on a low-cost chain (chain and date to be set by Gary); DINO gets its own chain and becomes a real coin later, if it takes off.</p>
       </div>
       <div class="coin">
         <span class="sym">CROC</span>
@@ -281,14 +303,14 @@ window.GATORRENT_GOOGLE_ADS = {
         <p>GAT is the governance token. It is spent, not just held: crack eggs for speed, hatch and evolve, pay minting fees. Staking locks tokens; it does not remove supply, so it is not a sink.</p>
       </div>
     </div>
-    <p class="sub" style="margin-top:20px;margin-bottom:0">The loop, as designed: bandwidth &rarr; siphon &rarr; egg &rarr; hatch &rarr; croc or dino &rarr; redeem, stake, or crack for speed. The pool is peer-to-peer &mdash; there is no central server. Each person&rsquo;s connection is enough to run the egging network, and participants verify each other from the pool, so the numbers are real, not self-reported. Even one user detected is a server pool to use from.</p>
+    <p class="sub" style="margin-top:20px;margin-bottom:0">The loop, as designed: bandwidth &rarr; siphon &rarr; egg &rarr; hatch &rarr; croc or dino &rarr; redeem, stake, or crack for speed. Serving is peer-to-peer between clients; a small discovery service only handles signed client announcements and the public pool statistics on this page &mdash; it does not serve your downloads. Credit comes from receiver-signed receipts for verified bytes, the siphon is a fixed 2% of verified bandwidth under a 5&nbsp;Mbps per-client cap (the cap, not the take), and serving yourself earns exactly zero. Earnings today are local and in-platform only: no real crypto can be earned yet, nothing here is a promise of income, and Gary does not run a client in the pool as owner &mdash; there is no owner heartbeat, port, or reporting path from your copy to him.</p>
   </div>
 </section>
 
 <section>
   <div class="wrap">
     <h2>Active <span class="g">pool</span></h2>
-    <p class="sub">Server connection &amp; bandwidth stats, detected from the pool itself &mdash; signed client announcements (active in the last 30 minutes) and receiver-signed segment receipts only. If no client has announced, or the feed goes stale, these read 0/stale. They are never estimated or invented.</p>
+    <p class="sub">Server connection &amp; bandwidth stats, detected from the pool itself &mdash; signed client announcements (active in the last 30 minutes) and receiver-signed segment receipts only. If no client has announced, or the feed goes stale, these read 0/stale &mdash; including right now, if that is what the feed says. They are never estimated or invented. Pool serving between two separate home networks is not proven yet (UPnP only, no relay), so a zero here is the honest state, not a display bug.</p>
 <!-- Gatorrent public page: actual detected pool rates.
      Polls the discovery worker's pool-stats feed (active clients from
      signed announcements in the last 30 minutes; verified rate from
@@ -381,12 +403,12 @@ window.GATORRENT_GOOGLE_ADS = {
         <div><b>Speed, siphon &amp; loader fixes &mdash; tested</b><span>Triple-buffer + SPSC speed ring (20/20 tests), SoundCloud sets (27/27), loader lock-up fix (20/20 + 10/10 smoke). Log refresh 188&times; faster at a million lines.</span></div>
       </div>
       <div class="status-row">
-        <span class="dot build"></span>
-        <div><b>Media downloads &mdash; YouTube single proven live</b><span>A YouTube single download is proven live on the new build (a 4K video, completed end-to-end). SoundCloud set end-to-end proof is still to come.</span></div>
+        <span class="dot ok"></span>
+        <div><b>Media downloads &mdash; proven live</b><span>A YouTube single download completed end-to-end on the current build (4K, with audio), and a real SoundCloud track downloaded through the app on 2026-12-20. SoundCloud set/playlist handling is implemented and tested.</span></div>
       </div>
       <div class="status-row">
         <span class="dot soon"></span>
-        <div><b>Crypto &mdash; deploying on Base by Dec 10, 2026</b><span>DINO, CROC and GAT go out as our own tokens on Base (under $1 to deploy). Not live yet &mdash; the economy in the app today is local. DINO gets its own chain later, if it takes off.</span></div>
+        <div><b>Crypto &mdash; not live on-chain yet</b><span>DINO, CROC and GAT are planned as our own tokens on a low-cost chain; the chain and deployment date are to be set by Gary. The economy in the app today is local and in-platform only, and no real crypto can be earned today. DINO gets its own chain later, if it takes off.</span></div>
       </div>
       <div class="status-row">
         <span class="dot soon"></span>
@@ -394,31 +416,81 @@ window.GATORRENT_GOOGLE_ADS = {
       </div>
       <div class="status-row">
         <span class="dot soon"></span>
-        <div><b>Windows &mdash; untested</b><span>macOS and Linux are the tested platforms. Windows is not claimed to work until it is actually tested there.</span></div>
+        <div><b>Windows &amp; Apple Silicon &mdash; not built yet</b><span>There is no Windows or Apple Silicon build. Linux runs from source. Only the Intel macOS DMG above is a packaged download.</span></div>
+      </div>
+      <div class="status-row">
+        <span class="dot ok"></span>
+        <div><b>macOS Intel DMG &mdash; released 2026-12-20</b><span>V1.0.0 Alpha is out as a <a href="https://github.com/GareBear99/Gatorrent/releases/download/v1.0.0-alpha/Gatorrent-V1.0.0-Alpha-macOS-Intel.dmg">214 MB DMG for Intel Macs</a> (<a href="https://github.com/GareBear99/Gatorrent/releases/tag/v1.0.0-alpha">release page</a>). It is an alpha and is not Apple-notarized yet, so macOS may warn on first open.</span></div>
+      </div>
+      <div class="status-row">
+        <span class="dot soon"></span>
+        <div><b>Peer pool &mdash; detection live, serving unproven</b><span>Signed announcements and receiver-signed receipts feed the Active pool section above, which currently detects nobody. Serving between two separate networks (NAT traversal beyond UPnP, no relay) is not proven yet, and no earnings are guaranteed.</span></div>
       </div>
     </div>
   </div>
 </section>
 
-<section style="background:var(--bg2);border-top:1px solid var(--line);border-bottom:1px solid var(--line)">
+<section id="download" style="background:var(--bg2);border-top:1px solid var(--line);border-bottom:1px solid var(--line)">
   <div class="wrap">
-    <h2>Run <span class="g">it</span></h2>
-    <p class="sub">macOS and Linux. You need Python, VLC, and yt-dlp on your PATH for media downloads.</p>
+    <h2>Download <span class="g">Gatorrent</span></h2>
+    <p class="sub">V1.0.0 Alpha for <b>Intel Macs</b>, released 2026-12-20. Windows and Apple Silicon builds do not exist yet; Linux runs from source below.</p>
     <div class="steps">
-      <div class="step"><span class="n">1</span><div><b>Clone it</b><span><code>git clone https://github.com/GareBear99/gatorrent.git</code></span></div></div>
-      <div class="step"><span class="n">2</span><div><b>Install the requirements</b><span><code>python3 -m venv venv &amp;&amp; source venv/bin/activate &amp;&amp; pip install -r requirements.txt</code> &mdash; plus VLC and yt-dlp.</span></div></div>
+      <div class="step"><span class="n">1</span><div><b>Download the DMG</b><span><a href="https://github.com/GareBear99/Gatorrent/releases/download/v1.0.0-alpha/Gatorrent-V1.0.0-Alpha-macOS-Intel.dmg">Gatorrent-V1.0.0-Alpha-macOS-Intel.dmg</a> &mdash; 214,412,510 bytes. Full details and notes are on the <a href="https://github.com/GareBear99/Gatorrent/releases/tag/v1.0.0-alpha">release page</a>; every release is listed under <a href="https://github.com/GareBear99/Gatorrent/releases">all releases</a>.</span></div></div>
+      <div class="step"><span class="n">2</span><div><b>Install it</b><span>Open the DMG and drag <b>Gatorrent.app</b> into your Applications folder, then launch it from there.</span></div></div>
+      <div class="step"><span class="n">3</span><div><b>First open</b><span>This alpha is not Apple-notarized yet, so macOS may warn that the developer cannot be verified &mdash; that warning is expected for this build. Gatorrent may also ask for local-network access (for UPnP port mapping) and access to your Downloads folder; only you can allow those prompts, and downloads need the folder permission.</span></div></div>
+      <div class="step"><span class="n">4</span><div><b>Check the file (optional)</b><span>SHA-256 of the DMG: <code>f8a142407f25452d4173c904c704cc3d2d6ad9d6375a6fb1d979c706883ddd96</code></span></div></div>
+    </div>
+    <h2 style="margin-top:40px">Run from <span class="g">source</span></h2>
+    <p class="sub">For Linux and developers. You need Python 3.11+, VLC, yt-dlp and ffmpeg.</p>
+    <div class="steps">
+      <div class="step"><span class="n">1</span><div><b>Clone it</b><span><code>git clone https://github.com/GareBear99/Gatorrent.git</code></span></div></div>
+      <div class="step"><span class="n">2</span><div><b>Install the requirements</b><span><code>cd Gatorrent &amp;&amp; python3 -m venv venv &amp;&amp; source venv/bin/activate &amp;&amp; pip install -r requirements.txt</code> &mdash; plus VLC, yt-dlp and ffmpeg.</span></div></div>
       <div class="step"><span class="n">3</span><div><b>Launch it</b><span><code>./run.sh</code> &mdash; that is the one supported launch path.</span></div></div>
     </div>
-    <p class="sub" style="margin-top:18px;margin-bottom:0">Full instructions, troubleshooting, and what each system does are in the <a href="https://github.com/GareBear99/gatorrent#readme">README</a>.</p>
+    <p class="sub" style="margin-top:18px;margin-bottom:0">Full instructions, troubleshooting, and what each system does are in the <a href="https://github.com/GareBear99/Gatorrent#readme">README</a>.</p>
+  </div>
+</section>
+
+<section id="support">
+  <div class="wrap">
+    <h2>Support, privacy &amp; <span class="g">terms</span></h2>
+    <p class="sub">The plain version. Gatorrent is free, open-source software in alpha; use it for content you have the right to download and share.</p>
+    <div class="grid">
+      <div class="card legal" id="support-card">
+        <h3>Support</h3>
+        <p>Found a bug or want a feature? Open an issue on <a href="https://github.com/GareBear99/Gatorrent/issues">GitHub Issues</a> &mdash; include your macOS version, whether you used the DMG or source, and what you were downloading when it happened.</p>
+        <p>More from the same studio: the <a href="https://garebear99.github.io/TizWildinEntertainmentHUB/">TizWildin Entertainment HUB</a>, <a href="https://garebearproductionz.itch.io/">GareBearProductionz on itch.io</a>, <a href="https://soundcloud.com/tizwildin">SoundCloud</a> and <a href="https://www.youtube.com/@gfgfvmhj">YouTube</a>.</p>
+      </div>
+      <div class="card legal" id="privacy">
+        <h3>Privacy</h3>
+        <p>Gatorrent needs no account to download. Your downloads, library and in-app economy balances live on your own machine.</p>
+        <p>Like every torrent client, seeding and downloading expose your IP address to the peers you connect to. If pool features are active, the client sends signed announcements and receiver-signed receipts to the discovery service so the public pool statistics above can be computed; those statistics are aggregate counts and rates. Gary does not run a client in the pool as owner, and there is no owner heartbeat or reporting path from your copy to him.</p>
+        <p>This page shows house advertisements for TizWildin Entertainment properties in the footer bar. No Google advertising code is loaded on this page at this time.</p>
+      </div>
+      <div class="card legal" id="terms">
+        <h3>Terms &amp; safety</h3>
+        <p>Gatorrent is provided free under the <a href="https://github.com/GareBear99/Gatorrent/blob/main/LICENSE">GNU General Public License v3.0</a>, as alpha software, without warranty. Only download and share content you have the legal right to; you are responsible for what you transfer and for the bandwidth you contribute.</p>
+        <p>The creature economy is local and in-platform today. DINO, CROC and GAT are not live on-chain, have no market price, and no earnings &mdash; in-platform or otherwise &mdash; are guaranteed. Nothing on this page is financial advice or an offer to sell tokens.</p>
+        <p>Download Gatorrent only from the <a href="https://github.com/GareBear99/Gatorrent/releases/tag/v1.0.0-alpha">official release page</a> linked above, and check the SHA-256 if you want to be certain you have the exact file.</p>
+      </div>
+    </div>
   </div>
 </section>
 
 <footer>
   <div class="wrap">
     <div class="links">
-      <a href="https://github.com/GareBear99/gatorrent">GitHub repo</a>
+      <a href="https://github.com/GareBear99/Gatorrent/releases/download/v1.0.0-alpha/Gatorrent-V1.0.0-Alpha-macOS-Intel.dmg">Download (Intel Mac)</a>
+      <a href="https://github.com/GareBear99/Gatorrent/releases">Releases</a>
+      <a href="https://github.com/GareBear99/Gatorrent">GitHub repo</a>
+      <a href="https://garebear99.github.io/TizWildinEntertainmentHUB/">TizWildin Entertainment HUB</a>
       <a href="https://garebearproductionz.itch.io/">itch.io &mdash; GareBearProductionz</a>
-      <a href="https://github.com/GareBear99/gatorrent/issues">Issues</a>
+      <a href="https://soundcloud.com/tizwildin">SoundCloud</a>
+      <a href="https://www.youtube.com/@gfgfvmhj">YouTube</a>
+      <a href="https://github.com/GareBear99/Gatorrent/issues">Issues</a>
+      <a href="#privacy">Privacy</a>
+      <a href="#terms">Terms</a>
+      <a href="https://github.com/GareBear99/Gatorrent/blob/main/LICENSE">Licence (GPL-3.0)</a>
     </div>
     <div>Gatorrent &mdash; by GareBearProductionz / TizWildin Entertainment. Torrent, YouTube &amp; SoundCloud downloads with a creature economy. DINO is the coin, CROC is the token, GAT is governance.</div>
   </div>
@@ -480,7 +552,28 @@ window.GATORRENT_GOOGLE_ADS = {
         click_url: "https://garebear99.github.io/Gatorrent/" },
       { id: "house-eggs",
         text: "Egging is live in-platform. Crypto comes after earned amounts validate.",
-        click_url: "https://garebear99.github.io/Gatorrent/" } ] };
+        click_url: "https://garebear99.github.io/Gatorrent/" },
+      { id: "winter-sale",
+        text: "itch Winter Sale: 14 packs, all for $6.50 \u2014 ends Jan 5.",
+        click_url: "https://itch.io/s/233015/winter-sale-2026" },
+      { id: "geometric-relic-ciphers",
+        text: "Geometric Relic Ciphers \u2014 $1 on itch.io.",
+        click_url: "https://garebearproductionz.itch.io/geometric-relic-ciphers" },
+      { id: "void-relic-gate",
+        text: "Void Relic Gate \u2014 $2.50 on itch.io.",
+        click_url: "https://garebearproductionz.itch.io/void-relic-gate" },
+      { id: "stone-throne",
+        text: "Stone Throne \u2014 free on itch.io.",
+        click_url: "https://garebearproductionz.itch.io/stone-throne" },
+      { id: "hub-plugins",
+        text: "FreeEQ8 and more plugins at TizWildin Entertainment HUB.",
+        click_url: "https://garebear99.github.io/TizWildinEntertainmentHUB/" },
+      { id: "lucid",
+        text: "Lucid Terminal \u2014 LuciferAI built in.",
+        click_url: "https://garebear99.github.io/lucid-terminal/" },
+      { id: "admension",
+        text: "ADMENSION \u2014 the TizWildin Entertainment link shortener.",
+        click_url: "https://garebear99.github.io/ADMENSION/" } ] };
   var bar = document.getElementById("gatorrent-footer-anchor");
   var slot = document.getElementById("gfa-creative");
   var cfg = HOUSE, timer = null, reopenTimer = null, localIndex = -1;
