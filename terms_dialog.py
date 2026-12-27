@@ -9,7 +9,7 @@ from PyQt5 import QtWidgets, QtCore, QtGui
 try:
     from version import VERSION_FULL, APP_NAME, APP_TITLE, COPYRIGHT
 except ImportError:
-    VERSION_FULL = "V1.0.0 Alpha"
+    VERSION_FULL = "V1.0.1 Alpha"
     APP_NAME = "Gatorrent"
     APP_TITLE = f"{APP_NAME} {VERSION_FULL}"
     COPYRIGHT = "© 2024 GareBearEnterprises. All rights reserved."

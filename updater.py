@@ -97,7 +97,7 @@ PROMPT_MODES = (PROMPT_ASK, PROMPT_AUTO, PROMPT_NEVER)
 # Version handling
 # ----------------------------------------------------------------------
 def parse_version(text):
-    """'v1.2.3' / '1.2.3-beta' / 'V1.0.0 Alpha' -> comparable tuple.
+    """'v1.2.3' / '1.2.3-beta' / 'V1.0.1 Alpha' -> comparable tuple.
 
     Returns ((major, minor, patch), stage_rank, stage_num) where a
     pre-release stage (alpha/beta/rc) sorts before the plain release.

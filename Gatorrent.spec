@@ -313,6 +313,7 @@ app = BUNDLE(  # noqa: F821
         "CFBundleName": "Gatorrent",
         "CFBundleDisplayName": "Gatorrent",
         "CFBundleShortVersionString": _VERSION,
+        "CFBundleVersion": _VERSION,
         "NSHighResolutionCapable": True,
         "LSMinimumSystemVersion": "10.13",
         # Same string build_macos_local.sh stamps and

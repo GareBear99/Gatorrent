@@ -6,7 +6,7 @@
 | ------- | --------- |
 | Latest (`main`) | ✅ |
 
-Gatorrent is in active development (1.0.0 Alpha). Security fixes land on
+Gatorrent is in active development (1.0.1 Alpha). Security fixes land on
 `main`; there are no maintained release branches yet.
 
 ## Reporting a vulnerability

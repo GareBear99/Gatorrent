@@ -2,7 +2,7 @@
 >
 > 🌐 **[Website — garebear99.github.io/Gatorrent](https://garebear99.github.io/Gatorrent/)** · 🎧 [SoundCloud](https://soundcloud.com/tizwildin) · ▶️ [YouTube](https://www.youtube.com/@gfgfvmhj)
 
-> **Release status:** V1.0.1 Alpha is released (2026-12-27) for **Intel Macs**: [download the DMG](https://github.com/GareBear99/Gatorrent/releases/download/v1.0.1-alpha/Gatorrent-V1.0.1-Alpha-macOS-Intel.dmg) (214,356,152 bytes, SHA-256 `e9e76c411732d2cdc33da346e6cb2243577b9036acdf836dcc138cb54558bac9`) or see the [release page](https://github.com/GareBear99/Gatorrent/releases/tag/v1.0.1-alpha). It is not Apple-notarized yet, so macOS may warn on first open. There is no Windows or Apple Silicon build yet; Linux runs from source. Pool serving is verified-receipt based; DINO/CROC amounts are in-platform until deployment is separately approved.
+> **Release status:** V1.0.1 Alpha is released (2026-12-27) for **Intel Macs**: [download the DMG](https://github.com/GareBear99/Gatorrent/releases/download/v1.0.1-alpha/Gatorrent-V1.0.1-Alpha-macOS-Intel.dmg) (214,385,934 bytes, SHA-256 `09d6303a424fc9d1377c755b60ebe7649b15331d34a175ede5c28af5c446af15`) or see the [release page](https://github.com/GareBear99/Gatorrent/releases/tag/v1.0.1-alpha). It is not Apple-notarized yet, so macOS may warn on first open. There is no Windows or Apple Silicon build yet; Linux runs from source. Pool serving is verified-receipt based; DINO/CROC amounts are in-platform until deployment is separately approved.
 
 <div align="center">
 
@@ -65,7 +65,7 @@ default). Set them once and forget them.
 
 ## Screenshots
 
-*Gatorrent V1.0.0 Alpha running on a Mac.*
+*Gatorrent running on a Mac.*
 
 <table>
   <tr>
@@ -151,7 +151,7 @@ guaranteed.
 ### Download (Intel Mac)
 
 [**Download Gatorrent V1.0.1 Alpha for macOS (Intel)**](https://github.com/GareBear99/Gatorrent/releases/download/v1.0.1-alpha/Gatorrent-V1.0.1-Alpha-macOS-Intel.dmg) —
-214,356,152 bytes, SHA-256 `e9e76c411732d2cdc33da346e6cb2243577b9036acdf836dcc138cb54558bac9`.
+214,385,934 bytes, SHA-256 `09d6303a424fc9d1377c755b60ebe7649b15331d34a175ede5c28af5c446af15`.
 Open the DMG, drag **Gatorrent.app** to Applications, and launch it. This
 alpha is not Apple-notarized yet, so macOS may warn on first open; it may
 also ask for local-network (UPnP) and Downloads-folder permission, which
