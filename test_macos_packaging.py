@@ -108,9 +108,11 @@ check("spec uses the macOS .icns icon",
       and os.path.exists(os.path.join(HERE, "Art", "gatorrent.icns")))
 
 # --- Existing deps: libtorrent optional, others collected if present ---
-check("libtorrent collected only if present (optional)",
+check("libtorrent required: spec aborts build when missing",
       '_optional("libtorrent")' in spec
-      and 'collect_all("libtorrent")' in spec)
+      and 'collect_all("libtorrent")' in spec
+      and 'refusing to' in spec
+      and 'WARNING libtorrent' not in spec)
 for dep in ("vlc", "yt_dlp", "flask", "aiohttp", "psutil",
             "speedtest", "qrcode", "cryptography"):
     check(f"spec collects existing dep {dep}", dep in spec)

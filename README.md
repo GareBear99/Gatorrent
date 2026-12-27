@@ -2,7 +2,7 @@
 >
 > 🌐 **[Website — garebear99.github.io/Gatorrent](https://garebear99.github.io/Gatorrent/)** · 🎧 [SoundCloud](https://soundcloud.com/tizwildin) · ▶️ [YouTube](https://www.youtube.com/@gfgfvmhj)
 
-> **Release status:** V1.0.0 Alpha is released (2026-12-20) for **Intel Macs**: [download the DMG](https://github.com/GareBear99/Gatorrent/releases/download/v1.0.0-alpha/Gatorrent-V1.0.0-Alpha-macOS-Intel.dmg) (214,412,510 bytes, SHA-256 `f8a142407f25452d4173c904c704cc3d2d6ad9d6375a6fb1d979c706883ddd96`) or see the [release page](https://github.com/GareBear99/Gatorrent/releases/tag/v1.0.0-alpha). It is not Apple-notarized yet, so macOS may warn on first open. There is no Windows or Apple Silicon build yet; Linux runs from source. Pool serving is verified-receipt based; DINO/CROC amounts are in-platform until deployment is separately approved.
+> **Release status:** V1.0.1 Alpha is released (2026-12-27) for **Intel Macs**: [download the DMG](https://github.com/GareBear99/Gatorrent/releases/download/v1.0.1-alpha/Gatorrent-V1.0.1-Alpha-macOS-Intel.dmg) (214,356,152 bytes, SHA-256 `e9e76c411732d2cdc33da346e6cb2243577b9036acdf836dcc138cb54558bac9`) or see the [release page](https://github.com/GareBear99/Gatorrent/releases/tag/v1.0.1-alpha). It is not Apple-notarized yet, so macOS may warn on first open. There is no Windows or Apple Silicon build yet; Linux runs from source. Pool serving is verified-receipt based; DINO/CROC amounts are in-platform until deployment is separately approved.
 
 <div align="center">
 
@@ -16,7 +16,7 @@
 
 <img src="https://img.shields.io/badge/Platform-macOS%20Intel%20DMG%20%7C%20Linux%20source-94a3b8?style=flat" alt="Platform: macOS Intel DMG, Linux from source" />
 <img src="https://img.shields.io/badge/Python-3.11%2B-3776ab?style=flat&logo=python&logoColor=white" alt="Python 3.11+" />
-<img src="https://img.shields.io/badge/Version-1.0.0%20Alpha-f59e0b?style=flat" alt="Version 1.0.0 Alpha" />
+<img src="https://img.shields.io/badge/Version-1.0.1%20Alpha-f59e0b?style=flat" alt="Version 1.0.1 Alpha" />
 <img src="https://img.shields.io/badge/Status-Active%20development-22c55e?style=flat" alt="Status: active development" />
 <a href="https://github.com/GareBear99/Gatorrent"><img src="https://img.shields.io/github/stars/GareBear99/gatorrent?style=flat&label=Stars&color=eab308" alt="GitHub stars" /></a>
 
@@ -141,7 +141,7 @@ guaranteed.
 | Speed / siphon / loader fixes | ✅ Tested (speed ring 20/20, SoundCloud sets 27/27, loader fix 20/20 + smoke 10/10) |
 | Spotify | ⏳ Coming via spotdl (YouTube audio matched to Spotify metadata — not Spotify's own audio). Not implemented yet |
 | DINO / CROC / GAT on-chain | ⏳ In progress, deployment separately approved by Gary. Local economy only today |
-| macOS Intel DMG | ✅ V1.0.0 Alpha released 2026-12-20 (not Apple-notarized yet) |
+| macOS Intel DMG | ✅ V1.0.1 Alpha released 2026-12-27 (not Apple-notarized yet) |
 | Windows / Apple Silicon | ⚠️ Not built yet — no packaged build exists |
 | Linux | 🟡 Runs from source (see Quick start) |
 | Peer pool | 🟡 Detection live (signed announcements/receipts); currently detects nobody, two-network serving unproven (UPnP only, no relay) |
@@ -150,12 +150,12 @@ guaranteed.
 
 ### Download (Intel Mac)
 
-[**Download Gatorrent V1.0.0 Alpha for macOS (Intel)**](https://github.com/GareBear99/Gatorrent/releases/download/v1.0.0-alpha/Gatorrent-V1.0.0-Alpha-macOS-Intel.dmg) —
-214,412,510 bytes, SHA-256 `f8a142407f25452d4173c904c704cc3d2d6ad9d6375a6fb1d979c706883ddd96`.
+[**Download Gatorrent V1.0.1 Alpha for macOS (Intel)**](https://github.com/GareBear99/Gatorrent/releases/download/v1.0.1-alpha/Gatorrent-V1.0.1-Alpha-macOS-Intel.dmg) —
+214,356,152 bytes, SHA-256 `e9e76c411732d2cdc33da346e6cb2243577b9036acdf836dcc138cb54558bac9`.
 Open the DMG, drag **Gatorrent.app** to Applications, and launch it. This
 alpha is not Apple-notarized yet, so macOS may warn on first open; it may
 also ask for local-network (UPnP) and Downloads-folder permission, which
-only you can allow. Release notes: [https://github.com/GareBear99/Gatorrent/releases/tag/v1.0.0-alpha](https://github.com/GareBear99/Gatorrent/releases/tag/v1.0.0-alpha).
+only you can allow. Release notes: [https://github.com/GareBear99/Gatorrent/releases/tag/v1.0.1-alpha](https://github.com/GareBear99/Gatorrent/releases/tag/v1.0.1-alpha).
 Windows and Apple Silicon builds do not exist yet.
 
 ### Run from source (Linux / developers)
@@ -236,7 +236,7 @@ opening a public issue.
 ## Support
 
 - **Landing page:** https://garebear99.github.io/Gatorrent/
-- **Download:** [https://github.com/GareBear99/Gatorrent/releases/download/v1.0.0-alpha/Gatorrent-V1.0.0-Alpha-macOS-Intel.dmg](https://github.com/GareBear99/Gatorrent/releases/download/v1.0.0-alpha/Gatorrent-V1.0.0-Alpha-macOS-Intel.dmg)
+- **Download:** [https://github.com/GareBear99/Gatorrent/releases/download/v1.0.1-alpha/Gatorrent-V1.0.1-Alpha-macOS-Intel.dmg](https://github.com/GareBear99/Gatorrent/releases/download/v1.0.1-alpha/Gatorrent-V1.0.1-Alpha-macOS-Intel.dmg)
 - **Releases:** [github.com/GareBear99/Gatorrent/releases](https://github.com/GareBear99/Gatorrent/releases)
 - **Issues:** [github.com/GareBear99/Gatorrent/issues](https://github.com/GareBear99/Gatorrent/issues)
 - **Hub:** [TizWildin Entertainment Hub](https://garebear99.github.io/TizWildinEntertainmentHUB/)

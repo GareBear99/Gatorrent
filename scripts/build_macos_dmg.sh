@@ -14,12 +14,12 @@
 #       the build tree afterwards. It is gitignored and never
 #       committed. Owner/root seeds must never be passed here.
 # Optional:
-#   OUTPUT=/path/to/Gatorrent-V1.0.0-Alpha-macOS-Intel.dmg
+#   OUTPUT=/path/to/Gatorrent-V1.0.1-Alpha-macOS-Intel.dmg
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 PYTHON="${PYTHON:-python3}"
-OUTPUT="${OUTPUT:-$PWD/dist/Gatorrent-V1.0.0-Alpha-macOS-Intel.dmg}"
+OUTPUT="${OUTPUT:-$PWD/dist/Gatorrent-V1.0.1-Alpha-macOS-Intel.dmg}"
 APP="$PWD/dist/Gatorrent.app"
 
 if [ "$(uname)" != "Darwin" ]; then
@@ -77,6 +77,7 @@ find "$APP" -name QtWebEngineProcess -type f | grep -q .
 find "$APP" -name 'qtwebengine_resources.pak' | grep -q .
 find "$APP" -name 'pool_trust.json' | grep -q .
 find "$APP" -name 'ffmpeg' -type f | grep -q .
+find "$APP" \( -name 'libtorrent*' -o -path '*libtorrent/*' \) | grep -q .
 codesign --verify --deep --strict "$APP"
 if codesign -dvv "$APP" 2>&1 | grep -q 'Signature=adhoc'; then
   echo "Refusing DMG: app is ad-hoc signed." >&2

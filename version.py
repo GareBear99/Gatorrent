@@ -8,7 +8,7 @@ Gatorrent Version Information
 # Version information
 VERSION_MAJOR = 1
 VERSION_MINOR = 0
-VERSION_PATCH = 0
+VERSION_PATCH = 1
 VERSION_STAGE = "Alpha"  # Alpha, Beta, RC, Release
 
 # Build version string
@@ -22,8 +22,8 @@ COMPANY_NAME = "GareBearEnterprises"
 COPYRIGHT = f"© 2024-2026 {COMPANY_NAME}. All Rights Reserved."
 
 # Build info (can be updated by build scripts)
-BUILD_DATE = "2026-12-12"
-BUILD_NUMBER = "002"
+BUILD_DATE = "2026-12-27"
+BUILD_NUMBER = "003"
 
 def get_version_string():
     """Get formatted version string"""

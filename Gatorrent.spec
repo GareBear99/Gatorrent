@@ -58,7 +58,7 @@ try:
     sys.path.insert(0, ROOT)
     from version import VERSION as _VERSION
 except Exception:
-    _VERSION = "1.0.0"
+    _VERSION = "1.0.1"
 
 
 def _require(module, pip_name):
@@ -221,16 +221,17 @@ else:
     print("Gatorrent.spec: WARNING yt_dlp not in build env; "
           "YouTube/SoundCloud downloads will be unavailable")
 
-# libtorrent: optional (torrent support degrades without it), but
-# when present collect its extension module and bundled libraries.
-if _optional("libtorrent"):
-    _lt_datas, _lt_binaries, _lt_hidden = collect_all("libtorrent")
-    datas += _lt_datas
-    binaries += _lt_binaries
-    hiddenimports += ["libtorrent"] + _lt_hidden
-else:
-    print("Gatorrent.spec: WARNING libtorrent not in build env; "
-          "bundle will run with torrent functionality disabled")
+# libtorrent: REQUIRED. A bundle without it accepts magnets then
+# dies with "'NoneType' object has no attribute 'session'"
+# (Gary, 2026-12-26). Refuse to build a crippled torrent client.
+if not _optional("libtorrent"):
+    raise SystemExit(
+        "Gatorrent.spec: libtorrent not in build env; refusing to "
+        "build a bundle with torrent functionality disabled")
+_lt_datas, _lt_binaries, _lt_hidden = collect_all("libtorrent")
+datas += _lt_datas
+binaries += _lt_binaries
+hiddenimports += ["libtorrent"] + _lt_hidden
 
 # ffmpeg: yt-dlp needs it to merge separate video/audio streams and
 # extract MP3/WAV. Collect the build machine's ffmpeg binary into the

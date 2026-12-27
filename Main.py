@@ -378,9 +378,18 @@ if __name__ == "__main__":
 # Now import the dependencies
 try:
     import libtorrent as lt
-except ImportError:
-    print("⚠️  libtorrent not available - torrent functionality disabled")
+    LIBTORRENT_IMPORT_ERROR = None
+except Exception as _lt_exc:  # ImportError, missing dylib, arch mismatch...
+    print(f"⚠️  libtorrent not available ({_lt_exc}) - torrent functionality disabled")
     lt = None
+    LIBTORRENT_IMPORT_ERROR = str(_lt_exc)
+
+TORRENT_ENGINE_AVAILABLE = lt is not None
+TORRENT_ENGINE_UNAVAILABLE_MSG = (
+    "The torrent engine (libtorrent) is not available in this build"
+    + (f": {LIBTORRENT_IMPORT_ERROR}" if LIBTORRENT_IMPORT_ERROR else "")
+    + ". Magnet/torrent downloads cannot start; media downloads still work. "
+      "Please use a build that bundles libtorrent.")
 
 try:
     import vlc
@@ -426,7 +435,7 @@ except ImportError:
 try:
     from version import VERSION_FULL, APP_NAME, APP_TITLE
 except ImportError:
-    VERSION_FULL = "V1.0.0 Alpha"
+    VERSION_FULL = "V1.0.1 Alpha"
     APP_NAME = "Gatorrent"
     APP_TITLE = f"{APP_NAME} {VERSION_FULL}"
 
@@ -977,6 +986,10 @@ class CustomBrowserView(QtWidgets.QWidget):
 
         if link_url and not is_magnet:
             menu.addSeparator()
+            if str(link_url).split('?')[0].lower().endswith('.torrent'):
+                add_torrent_action = menu.addAction("🧲 Add Torrent Link")
+                add_torrent_action.triggered.connect(
+                    lambda: self._add_torrent_link(link_url))
             copy_link_action = menu.addAction("📋 Copy Link Address")
             copy_link_action.triggered.connect(lambda: self._copy_to_clipboard(link_url))
 
@@ -993,6 +1006,15 @@ class CustomBrowserView(QtWidgets.QWidget):
         except Exception as e:
             log_event(f"[ERROR] Failed to add magnet link: {e}")
             QtWidgets.QMessageBox.warning(self, "Error", f"Failed to add magnet link:\n{e}")
+
+    def _add_torrent_link(self, torrent_url):
+        try:
+            log_event("[BROWSER] Adding .torrent link from context menu")
+            self.main_app.add_torrent_from_url(str(torrent_url))
+            self.main_app.status("Torrent link added to downloads", "green")
+        except Exception as e:
+            log_event(f"[ERROR] Failed to add torrent link: {e}")
+            QtWidgets.QMessageBox.warning(self, "Error", f"Failed to add torrent link:\n{e}")
 
     def _copy_to_clipboard(self, text):
         """Copy text to clipboard"""
@@ -6938,6 +6960,8 @@ def _make_shared_torrent_session():
     TorrentWorker.__init__), so the active limits never start a
     queued torrent before its slot.
     """
+    if lt is None:
+        raise RuntimeError(TORRENT_ENGINE_UNAVAILABLE_MSG)
     session = lt.session()
     try:
         settings = session.get_settings()
@@ -15616,42 +15640,82 @@ class GatorrentApp(QtWidgets.QWidget):
             return True
         return False
 
+    def _torrent_engine_guard(self):
+        """True (and user told why) when magnet/torrent adds cannot run.
+
+        Root cause of Gary's 2026-12-26 right-click failure: a build
+        whose libtorrent import failed still accepted the magnet,
+        created a TorrentWorker, and died inside lt.session() with
+        "'NoneType' object has no attribute 'session'". Every add
+        path now checks the engine BEFORE appending an entry, so no
+        broken/stopped item is ever created.
+        """
+        if TORRENT_ENGINE_AVAILABLE:
+            return False
+        log_event(f"[ERROR] Torrent add blocked: {TORRENT_ENGINE_UNAVAILABLE_MSG}")
+        QMessageBox.warning(self, "Torrent Engine Unavailable",
+                            TORRENT_ENGINE_UNAVAILABLE_MSG)
+        return True
+
+    def add_torrent_from_magnet(self, magnet):
+        """Add a magnet link (browser right-click + dialog share this).
+
+        The browser context menu called this method for releases
+        where it did not exist, so right-click Add Magnet Link
+        always failed. Returns True when the entry was added.
+        """
+        magnet = (magnet or "").strip()
+        if not (magnet.startswith("magnet:") and "xt=urn:btih:" in magnet):
+            QMessageBox.warning(self, "Invalid Input", "Please enter a valid magnet link (magnet:?xt=urn:btih:...)")
+            return False
+        if self._torrent_engine_guard():
+            return False
+        if self._download_add_blocked(magnet):
+            return False
+        torrent_name = magnet_display_name(magnet)
+        download_entry = {"magnet": magnet, "name": torrent_name}
+        self.cfg["downloads"].append(download_entry)
+        save_config(self.cfg)
+        self.add_item_widget(download_entry)
+        self.update_queue_counter()
+        self.notify_system_event("TORRENT_ADDED", "➕ Torrent Added", torrent_name, play_sound=True)
+        if self.torrent_state_manager:
+            self.torrent_state_manager.add_or_update_torrent(
+                torrent_id=magnet, name=torrent_name, magnet=magnet,
+                save_path=self.cfg.get("download_path", DEFAULT_DOWNLOADS),
+                status="queued", is_media=False, is_folder=False)
+        return True
+
+    def add_torrent_from_url(self, url):
+        """Add an http(s) .torrent URL (browser right-click)."""
+        url = (url or "").strip()
+        if not (url.startswith("http://") or url.startswith("https://")):
+            QMessageBox.warning(self, "Invalid Input", "Please enter a valid HTTP/HTTPS URL")
+            return False
+        if self._torrent_engine_guard():
+            return False
+        if self._download_add_blocked(url):
+            return False
+        name = os.path.basename(url.split("?")[0]) or "URL Download"
+        download_entry = {"magnet": url, "name": name}
+        self.cfg["downloads"].append(download_entry)
+        save_config(self.cfg)
+        self.add_item_widget(download_entry)
+        self.update_queue_counter()
+        self.notify_system_event("TORRENT_ADDED", "➕ Torrent Added", name, play_sound=True)
+        return True
+
     def add_magnet_link(self):
         text, ok = QtWidgets.QInputDialog.getText(self, "Add Magnet Link", "Enter magnet link:")
         if ok and not text.strip():
             QMessageBox.warning(self, "Empty Input", "Enter a magnet link first.")
             return
         if ok and text.strip():
-            magnet = text.strip()
-            if self._download_add_blocked(magnet):
-                return
-            if magnet.startswith("magnet:") and "xt=urn:btih:" in magnet:
-                # Try to extract name from magnet link
-                torrent_name = magnet_display_name(magnet)
-
-                download_entry = {"magnet": magnet, "name": torrent_name}
-                self.cfg["downloads"].append(download_entry)
-                save_config(self.cfg)
-                self.add_item_widget(download_entry)
-                self.update_queue_counter()
-                self.notify_system_event("TORRENT_ADDED", "➕ Torrent Added", torrent_name, play_sound=True)
-
-                # Save to torrent state manager
-                if self.torrent_state_manager:
-                    torrent_id = magnet  # Use magnet as unique ID
-                    self.torrent_state_manager.add_or_update_torrent(
-                        torrent_id=torrent_id,
-                        name=torrent_name,
-                        magnet=magnet,
-                        save_path=self.cfg.get("download_path", DEFAULT_DOWNLOADS),
-                        status="queued",
-                        is_media=False,
-                        is_folder=False
-                    )
-            else:
-                QMessageBox.warning(self, "Invalid Input", "Please enter a valid magnet link (magnet:?xt=urn:btih:...)")
+            self.add_torrent_from_magnet(text.strip())
 
     def add_torrent_file(self):
+        if self._torrent_engine_guard():
+            return
         file_path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Select .torrent File", "", "Torrent Files (*.torrent)")
         if file_path and self._download_add_blocked(file_path):
             return
@@ -15701,6 +15765,8 @@ class GatorrentApp(QtWidgets.QWidget):
                     self.add_music_download(url, "tiktok", force_wav)
                 elif self.is_facebook_url(url):
                     self.add_music_download(url, "facebook", force_wav)
+                elif self._torrent_engine_guard():
+                    return
                 else:
                     # Regular torrent URL
                     download_entry = {"magnet": url, "name": "URL Download"}
@@ -21214,10 +21280,16 @@ class DownloadItem(QtWidgets.QFrame):
                 except Exception as e:
                     log_event(f"[ERROR] Failed to create TorrentWorker for '{download.get('name', 'Unnamed')}': {e}")
                     self.progress.setValue(0)
-                    self.progress.setFormat("Error: Failed to initialize")
-                    self.stats_lbl.setText(f"❌ Error: {str(e)[:50]}")
-                    self.download['stopped'] = True
-                    save_config(self.app.cfg)
+                    if not TORRENT_ENGINE_AVAILABLE:
+                        # Engine missing in this build: keep the entry
+                        # resumable in a fixed build, say why plainly.
+                        self.progress.setFormat("Torrent engine unavailable")
+                        self.stats_lbl.setText("❌ libtorrent missing in this build - resume in a fixed build")
+                    else:
+                        self.progress.setFormat("Error: Failed to initialize")
+                        self.stats_lbl.setText(f"❌ Error: {str(e)[:50]}")
+                        self.download['stopped'] = True
+                        save_config(self.app.cfg)
 
             # Create worker after a short delay to not block UI
             QtCore.QTimer.singleShot(100, create_torrent_worker)

@@ -1,5 +1,26 @@
 # Gatorrent Changelog
 
+## 1.0.1 Alpha — released 2026-12-27 (macOS Intel)
+
+- Released as [`Gatorrent-V1.0.1-Alpha-macOS-Intel.dmg`](https://github.com/GareBear99/Gatorrent/releases/download/v1.0.1-alpha/Gatorrent-V1.0.1-Alpha-macOS-Intel.dmg)
+  (214,356,152 bytes, SHA-256 `e9e76c411732d2cdc33da346e6cb2243577b9036acdf836dcc138cb54558bac9`),
+  Intel Macs only; stable local signing, not Apple-notarized yet.
+  Release page: https://github.com/GareBear99/Gatorrent/releases/tag/v1.0.1-alpha
+- Fixed right-click **Add Magnet Link** and `.torrent` link adds: the
+  missing magnet handler is implemented, torrent-engine failures are
+  reported before a broken queue item is created, and packaging now
+  refuses to build or ship a bundle without libtorrent inside the app.
+  Gary confirmed the Pirate Bay right-click magnet flow worked.
+- Includes the download-area responsiveness/scroll fixes, NAT/UPnP,
+  torrent fast-resume and partial pool-fetch resume, media download
+  fixes, pool presence refresh and anti-self-serving serving credit.
+- Owner rule preserved: Gary does not run Gatorrent as owner; no owner
+  heartbeat, port or reporting path. Self-serving earns exactly zero.
+- Honest limits: no Windows or Apple Silicon build yet; Linux runs
+  from source. Two-network pool serving and real-router NAT behaviour
+  are not yet proven end to end, and macOS may ask for local-network
+  or Downloads-folder permission on first launch.
+
 ## 1.0.0 Alpha — released 2026-12-20 (macOS Intel)
 
 - Released as [`Gatorrent-V1.0.0-Alpha-macOS-Intel.dmg`](https://github.com/GareBear99/Gatorrent/releases/download/v1.0.0-alpha/Gatorrent-V1.0.0-Alpha-macOS-Intel.dmg)

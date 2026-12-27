@@ -61,9 +61,11 @@ if ! "$PYTHON" -c 'import PyInstaller' 2>/dev/null; then
   echo "  $PYTHON -m pip install pyinstaller" >&2
   exit 1
 fi
-"$PYTHON" -c 'import libtorrent' 2>/dev/null \
-  || echo "WARNING: libtorrent not importable; bundle will run" \
-          "with torrent functionality disabled."
+if ! "$PYTHON" -c 'import libtorrent' 2>/dev/null; then
+  echo "Refusing to build: libtorrent is not importable by $PYTHON." >&2
+  echo "The bundle would accept magnets then fail to initialize." >&2
+  exit 1
+fi
 
 # 2. Build -----------------------------------------------------------------
 "$PYTHON" -m PyInstaller --noconfirm --clean Gatorrent.spec
@@ -83,6 +85,12 @@ if ! find "$APP" -name 'qtwebengine_resources.pak' | grep -q .; then
   echo "Build failed: qtwebengine_resources.pak missing from $APP." >&2
   exit 1
 fi
+if ! find "$APP" \( -name 'libtorrent*' -o -path '*libtorrent/*' \) | grep -q .; then
+  echo "Build failed: libtorrent missing from $APP." >&2
+  echo "Do not ship this bundle; magnet adds would fail." >&2
+  exit 1
+fi
+echo "libtorrent verified in bundle"
 echo "WebEngine verified in bundle:"
 find "$APP" \( -name QtWebEngineProcess -o \
   -name 'qtwebengine_resources.pak' \) -print
